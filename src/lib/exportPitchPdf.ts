@@ -71,7 +71,7 @@ function drawSectionHeader(doc: jsPDF, kicker: string, title: string, subtitle?:
 }
 
 /**
- * Generates and downloads a real 7-page 16:9 widescreen PDF presentation deck
+ * Generates and downloads a real 8-page 16:9 widescreen PDF presentation deck
  * directly in the browser (bypasses blocked iframe window.print()).
  */
 export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
@@ -81,7 +81,7 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     format: [SLIDE_W, SLIDE_H],
   });
 
-  const totalSlides = 7;
+  const totalSlides = 8;
 
   // --- SLIDE 1: Cover ---
   drawChrome(doc, 1, totalSlides);
@@ -317,9 +317,72 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     doc.text('Visit Slide 4 or the Workbench to profile the active table before exporting.', MARGIN, s4Y + 14);
   }
 
-  // --- SLIDE 5: Live Scale Benchmark ---
+  // --- SLIDE 5: Ad-Hoc Drag-and-Drop CSV / JSON ---
   doc.addPage([SLIDE_W, SLIDE_H], 'landscape');
   drawChrome(doc, 5, totalSlides);
+  const sDropY = drawSectionHeader(
+    doc,
+    'Ad-hoc data exploration',
+    'Drop any CSV or JSON onto the omnibox',
+    'Raw local files become portable <table data-action="query-table"> markup hydrated in DuckDB-Wasm — zero uploads.'
+  );
+
+  doc.setDrawColor(BORDER);
+  doc.line(MARGIN, sDropY + 4, SLIDE_W - MARGIN, sDropY + 4);
+
+  const dropSteps = [
+    [
+      '01 Parse locally',
+      'Client-side CSV/TSV parser',
+      'Handles RFC-4180 CSV/TSV, JSON arrays of objects, wrapped { data/rows } payloads, and line-delimited NDJSON.',
+    ],
+    [
+      '02 Tag & hydrate',
+      'Auto-typed DuckDB table',
+      'Generates an HTML <table data-action="query-table" data-table-name="..."> and loads typed columns under the filename.',
+    ],
+    [
+      '03 Explore & export',
+      'Instant SQL, charts & HTML',
+      'Unlocks autocomplete, cross-file JOIN discovery, SVG relationship charts, and one-click Copy HTML export.',
+    ],
+  ];
+  const dColW = (CONTENT_W - 16) / 3;
+  dropSteps.forEach(([kicker, heading, detail], idx) => {
+    const x = MARGIN + idx * (dColW + 8);
+    const y = sDropY + 14;
+    doc.setFont('courier', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(ACCENT);
+    doc.text(kicker, x, y);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12.5);
+    doc.setTextColor(INK);
+    doc.text(heading, x, y + 8);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.setTextColor(BODY);
+    const lines = doc.splitTextToSize(detail, dColW) as string[];
+    doc.text(lines, x, y + 16);
+  });
+
+  doc.setFillColor(SURFACE);
+  doc.setDrawColor(BORDER);
+  doc.roundedRect(MARGIN, 118, CONTENT_W, 20, 2, 2, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(MUTED);
+  doc.text('Supported drop formats:', MARGIN + 6, 126);
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(INK);
+  doc.text('.csv   ·   .tsv   ·   .json   ·   .jsonl   ·   .ndjson   (multi-file drop supported for instant JOINs)', MARGIN + 6, 133);
+
+  // --- SLIDE 6: Live Scale Benchmark ---
+  doc.addPage([SLIDE_W, SLIDE_H], 'landscape');
+  drawChrome(doc, 6, totalSlides);
   const benchSubtitle =
     payload.benchRows.length > 0 && payload.benchGenMs !== null
       ? `Measured live on presenter device: 100,000 rows generated in ${payload.benchGenMs.toFixed(1)} ms inside DuckDB-Wasm.`
@@ -374,7 +437,7 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11.5);
     doc.setTextColor(INK);
-    doc.text('Run the 100k benchmark live in Slide 5 to embed your measured timings here.', MARGIN + 8, s5Y + 26);
+    doc.text('Run the 100k benchmark live in Slide 6 to embed your measured timings here.', MARGIN + 8, s5Y + 26);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9.5);
     doc.setTextColor(BODY);
@@ -385,9 +448,9 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     );
   }
 
-  // --- SLIDE 6: Microsoft Ecosystem Fit ---
+  // --- SLIDE 7: Microsoft Ecosystem Fit ---
   doc.addPage([SLIDE_W, SLIDE_H], 'landscape');
-  drawChrome(doc, 6, totalSlides);
+  drawChrome(doc, 7, totalSlides);
   const s6Y = drawSectionHeader(
     doc,
     'Strategic alignment',
@@ -444,9 +507,9 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     doc.text(lines, x + 6, y + 27.5);
   });
 
-  // --- SLIDE 7: 3-Week Pilot Roadmap ---
+  // --- SLIDE 8: 3-Week Pilot Roadmap ---
   doc.addPage([SLIDE_W, SLIDE_H], 'landscape');
-  drawChrome(doc, 7, totalSlides);
+  drawChrome(doc, 8, totalSlides);
   const s7Y = drawSectionHeader(
     doc,
     'Proposed evaluation',

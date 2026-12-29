@@ -14,7 +14,10 @@ import {
   Upload,
 } from 'lucide-react';
 import { DATASETS, DatasetDefinition } from '../data/datasets';
-import { parseDelimitedText } from '../lib/csv';
+import {
+  generateQueryTableHTML,
+  parseDataInput,
+} from '../lib/csv';
 import {
   KnownTableSummary,
   TableProfileReport,
@@ -50,11 +53,13 @@ const SUGGESTION_KIND_LABEL: Record<SQLSuggestion['kind'], string> = {
 
 export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const [activeDatasetId, setActiveDatasetId] = useState<string>(DATASETS[0].id);
-  const [customDataset, setCustomDataset] = useState<DatasetDefinition | null>(null);
+  const [customDatasets, setCustomDatasets] = useState<DatasetDefinition[]>([]);
   const [showImportPanel, setShowImportPanel] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [customTableName, setCustomTableName] = useState('custom_data');
   const [importError, setImportError] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
 
   const [sqlInput, setSqlInput] = useState<string>('SELECT * FROM table');
   const [cursorPos, setCursorPos] = useState<number>(19);
@@ -77,20 +82,23 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const [running, setRunning] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
+  const [copiedHtml, setCopiedHtml] = useState(false);
   const [page, setPage] = useState(0);
   const [sortState, setSortState] = useState<{ column: string; dir: 'ASC' | 'DESC' } | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const omniboxContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragCounterRef = useRef<number>(0);
   const loadSeqRef = useRef(0);
   const preloadedRef = useRef(false);
   const knownTablesRef = useRef<KnownTableSummary[]>([]);
 
   const activeDataset = useMemo<DatasetDefinition>(() => {
-    if (activeDatasetId === 'custom' && customDataset) return customDataset;
+    const customMatch = customDatasets.find((d) => d.id === activeDatasetId);
+    if (customMatch) return customMatch;
     return DATASETS.find((d) => d.id === activeDatasetId) || DATASETS[0];
-  }, [activeDatasetId, customDataset]);
+  }, [activeDatasetId, customDatasets]);
 
   const labelMap = useMemo(() => {
     return new Map(activeDataset.columns.map((c) => [c.key, c.label]));
@@ -400,6 +408,19 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     }
   };
 
+  const handleCopyHtmlTable = async () => {
+    const cols = result ? result.columns : activeDataset.columns.map((c) => ({ label: c.label }));
+    const rows = result ? result.rows : activeDataset.rows;
+    const html = generateQueryTableHTML(activeDataset.tableName, cols, rows);
+    try {
+      await navigator.clipboard.writeText(html);
+      setCopiedHtml(true);
+      window.setTimeout(() => setCopiedHtml(false), 1800);
+    } catch {
+      // Clipboard API may be blocked in restricted iframes
+    }
+  };
+
   const handleExportCSV = () => {
     if (!result) return;
     const csv = queryResultToCSV(result);
@@ -414,49 +435,117 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     URL.revokeObjectURL(url);
   };
 
-  const ingestCSVText = (raw: string, suggestedName?: string) => {
+  const ingestDataText = (raw: string, fileName?: string, overrideName?: string) => {
     setImportError(null);
-    const parsed = parseDelimitedText(raw);
-    if (parsed.columns.length === 0 || parsed.rows.length === 0) {
-      setImportError('Provide at least one header row and one data row (CSV or TSV).');
-      return;
-    }
+    setError(null);
 
-    const cleanName = sanitizeIdentifier(suggestedName || customTableName || 'custom_data', 0);
-    const firstCol = parsed.columns[0].key;
-    const newDs: DatasetDefinition = {
-      id: 'custom',
-      name: cleanName,
-      tableName: cleanName,
-      description: `Imported locally in browser (${parsed.rows.length.toLocaleString()} rows · ${parsed.columns.length} columns).`,
-      columns: parsed.columns,
-      rows: parsed.rows,
-      presets: [
-        { label: 'Select all', sql: 'SELECT * FROM table' },
-        { label: 'First 10 rows', sql: 'SELECT * FROM table LIMIT 10' },
-        { label: 'Row count', sql: 'SELECT COUNT(*) AS total_rows FROM table' },
-        {
-          label: `Filter ${firstCol} IS NULL`,
-          sql: `SELECT * FROM table WHERE ${quoteIdentifier(firstCol)} IS NULL`,
-        },
-      ],
-    };
-    setCustomDataset(newDs);
-    setActiveDatasetId('custom');
-    setShowImportPanel(false);
+    try {
+      const parsed = parseDataInput(raw, fileName);
+      if (parsed.columns.length === 0 || parsed.rows.length === 0) {
+        const msg = 'Provide at least one header/key and one data row (CSV, TSV, JSON, or NDJSON).';
+        setImportError(msg);
+        setError(msg);
+        return;
+      }
+
+      const cleanName = sanitizeIdentifier(overrideName || parsed.suggestedTableName || 'ad_hoc_table', 0);
+      const firstCol = parsed.columns[0].key;
+      const dsId = `custom-${cleanName}`;
+
+      const newDs: DatasetDefinition = {
+        id: dsId,
+        name: cleanName,
+        tableName: cleanName,
+        description: `Loaded from ${parsed.format.toUpperCase()} locally in browser (${parsed.rows.length.toLocaleString()} rows · ${parsed.columns.length} columns).`,
+        columns: parsed.columns,
+        rows: parsed.rows,
+        presets: [
+          { label: 'Select all', sql: 'SELECT * FROM table' },
+          { label: 'First 10 rows', sql: 'SELECT * FROM table LIMIT 10' },
+          { label: 'Row count', sql: 'SELECT COUNT(*) AS total_rows FROM table' },
+          {
+            label: `Filter ${firstCol} IS NULL`,
+            sql: `SELECT * FROM table WHERE ${quoteIdentifier(firstCol)} IS NULL`,
+          },
+        ],
+      };
+
+      setCustomDatasets((prev) => {
+        const filtered = prev.filter((d) => d.id !== dsId);
+        return [...filtered, newDs];
+      });
+      setActiveDatasetId(dsId);
+      setShowImportPanel(false);
+      setDropNotice(
+        `Created <table data-action="query-table" data-table-name="${cleanName}"> from ${fileName || parsed.format.toUpperCase()} · ${parsed.rows.length.toLocaleString()} rows`
+      );
+      window.setTimeout(() => setDropNotice(null), 5000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to parse dropped file.';
+      setImportError(msg);
+      setError(msg);
+    }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const readDroppedFile = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : '';
-      const baseName = file.name.replace(/\.[^.]+$/, '');
-      ingestCSVText(text, baseName);
+      ingestDataText(text, file.name);
+    };
+    reader.onerror = () => {
+      setError(`Unable to read "${file.name}".`);
     };
     reader.readAsText(file);
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    files.forEach(readDroppedFile);
     e.target.value = '';
+  };
+
+  const hasDraggedFiles = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes('Files');
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragCounterRef.current += 1;
+    setIsDraggingFile(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setIsDraggingFile(false);
+
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length === 0) return;
+
+    const supported = files.filter((f) => /\.(csv|tsv|json|jsonl|ndjson|txt)$/i.test(f.name));
+    if (supported.length === 0) {
+      setError('Drop a .csv, .tsv, .json, .jsonl, or .ndjson file to generate a queryable HTML table.');
+      return;
+    }
+
+    supported.forEach(readDroppedFile);
   };
 
   const totalPages = result ? Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE)) : 1;
@@ -500,42 +589,57 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               </button>
             );
           })}
+          {customDatasets.map((ds) => {
+            const active = activeDatasetId === ds.id;
+            return (
+              <button
+                key={ds.id}
+                type="button"
+                onClick={() => {
+                  setActiveDatasetId(ds.id);
+                  setShowImportPanel(false);
+                }}
+                className={`rounded-md px-3 py-1.5 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-white text-[#1D4ED8] shadow-xs'
+                    : 'text-[#1D4ED8]/80 hover:text-[#1D4ED8]'
+                }`}
+              >
+                {ds.name}
+              </button>
+            );
+          })}
           <button
             type="button"
-            onClick={() => {
-              if (customDataset && !showImportPanel) {
-                setActiveDatasetId('custom');
-              } else {
-                setShowImportPanel((v) => !v);
-              }
-            }}
+            onClick={() => setShowImportPanel((v) => !v)}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeDatasetId === 'custom' || showImportPanel
+              showImportPanel
                 ? 'bg-white text-[#1D4ED8] shadow-xs'
                 : 'text-[#475569] hover:text-[#0F172A]'
             }`}
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            Import CSV
+            Import file
           </button>
         </div>
       </div>
 
-      {/* Collapsible CSV Import Panel */}
+      {/* Collapsible CSV / JSON Import Panel */}
       {showImportPanel && (
         <section className="rounded-xl border border-[#CBD5E1] bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-[#0F172A]">Import local CSV or TSV data</h2>
+              <h2 className="text-sm font-semibold text-[#0F172A]">Import CSV, TSV, JSON, or NDJSON</h2>
               <p className="text-xs text-[#64748B]">
-                Parsed in memory and loaded directly into DuckDB-Wasm. Nothing is uploaded to a server.
+                Parsed locally into an HTML <code className="font-mono text-[#0F172A]">&lt;table data-action=&quot;query-table&quot;&gt;</code> and loaded into DuckDB-Wasm. You can also drop files straight onto the omnibox.
               </p>
             </div>
             <div className="flex items-center gap-2">
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".csv,.tsv,.txt"
+                multiple
+                accept=".csv,.tsv,.json,.jsonl,.ndjson,.txt"
                 onChange={handleFileUpload}
                 className="sr-only"
                 id="qt-csv-file"
@@ -560,14 +664,14 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
             <div className="flex-1 space-y-1">
               <label htmlFor="qt-paste-area" className="text-xs font-medium text-[#334155]">
-                Or paste CSV rows
+                Or paste CSV rows or JSON array
               </label>
               <textarea
                 id="qt-paste-area"
                 rows={4}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder={'id,column1,column2,region\n1,12.4,,west\n2,18.9,verified,east\n3,9.2,,north'}
+                placeholder={'[{"id":1,"column1":12.4,"column2":null,"region":"west"}]\n— or —\nid,column1,column2,region\n1,12.4,,west'}
                 className="w-full rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] p-2.5 font-mono text-xs text-[#0F172A] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
               />
             </div>
@@ -584,7 +688,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               />
               <button
                 type="button"
-                onClick={() => ingestCSVText(pasteText, customTableName)}
+                onClick={() => ingestDataText(pasteText, undefined, customTableName)}
                 className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Load into DuckDB
@@ -600,10 +704,44 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         </section>
       )}
 
-      {/* Main Query Surface (Single-Elevation Container) */}
-      <section className="rounded-xl border border-[#E2E8F0] bg-white">
+      {/* Main Query Surface (Single-Elevation Container + File Drop Target) */}
+      <section
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`relative rounded-xl border transition-colors bg-white ${
+          isDraggingFile ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/20' : 'border-[#E2E8F0]'
+        }`}
+      >
+        {/* Drag-and-Drop Overlay */}
+        {isDraggingFile && (
+          <div className="pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#1D4ED8] bg-[#EFF6FF]/92 backdrop-blur-[1px] px-6 text-center">
+            <Upload className="h-7 w-7 text-[#1D4ED8]" aria-hidden="true" />
+            <p className="mt-2.5 text-base font-semibold text-[#1E3A8A]">
+              Drop CSV, TSV, or JSON to create a queryable HTML table
+            </p>
+            <p className="mt-1 font-mono text-xs text-[#1D4ED8]">
+              Generates &lt;table data-action=&quot;query-table&quot;&gt; · loads into DuckDB-Wasm locally
+            </p>
+          </div>
+        )}
+
         {/* Omnibox Area with Live Context-Aware Auto-Suggest */}
         <div className="border-b border-[#E2E8F0] p-4 space-y-3">
+          {dropNotice && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2 text-xs text-[#1E3A8A]">
+              <span className="font-mono">{dropNotice}</span>
+              <button
+                type="button"
+                onClick={() => setDropNotice(null)}
+                className="font-medium text-[#1D4ED8] hover:underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           <div ref={omniboxContainerRef} className="relative">
             <form onSubmit={handleSubmit} className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <div className="flex flex-1 items-center gap-2.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3.5 py-2.5 focus-within:border-[#1D4ED8] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#1D4ED8]/15 transition-colors">
@@ -714,27 +852,32 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
             )}
           </div>
 
-          {/* Preset Query Buttons */}
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-            <span className="text-xs text-[#64748B]">Try:</span>
-            {activeDataset.presets.map((preset) => {
-              const isCurrent = sqlInput.trim() === preset.sql.trim();
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  onClick={() => handleRunSuggestedSql(preset.sql)}
-                  disabled={loading}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    isCurrent
-                      ? 'border-[#93C5FD] bg-[#EFF6FF] text-[#1D4ED8]'
-                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-[#CBD5E1] hover:bg-[#F1F5F9]'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
+          {/* Preset Query Buttons + Drop Hint */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+              <span className="text-xs text-[#64748B]">Try:</span>
+              {activeDataset.presets.map((preset) => {
+                const isCurrent = sqlInput.trim() === preset.sql.trim();
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => handleRunSuggestedSql(preset.sql)}
+                    disabled={loading}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isCurrent
+                        ? 'border-[#93C5FD] bg-[#EFF6FF] text-[#1D4ED8]'
+                        : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-[#CBD5E1] hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="hidden sm:inline text-xs text-[#64748B] whitespace-nowrap shrink-0">
+              Drop <code className="font-mono text-[#475569]">.csv</code> or <code className="font-mono text-[#475569]">.json</code> onto the omnibox
+            </span>
           </div>
 
           {/* SQL Error Alert */}
@@ -784,6 +927,19 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyHtmlTable}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[#475569] hover:bg-[#E2E8F0]/60 hover:text-[#0F172A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title='Copy <table data-action="query-table"> markup'
+            >
+              {copiedHtml ? (
+                <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {copiedHtml ? 'Copied HTML' : 'Copy HTML'}
+            </button>
             <button
               type="button"
               onClick={handleCopySql}

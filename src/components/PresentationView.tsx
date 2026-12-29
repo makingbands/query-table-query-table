@@ -9,8 +9,10 @@ import {
   Maximize2,
   Minimize2,
   Play,
+  Upload,
 } from 'lucide-react';
 import { DATASETS } from '../data/datasets';
+import { generateQueryTableHTML, parseDataInput } from '../lib/csv';
 import {
   KnownTableSummary,
   TableProfileReport,
@@ -50,10 +52,19 @@ const SLIDES: SlideMeta[] = [
   { id: 'problem', label: '02 Why local SQL' },
   { id: 'live-sql', label: '03 Live SQL demo' },
   { id: 'relationships', label: '04 Relationships' },
-  { id: 'scale', label: '05 Scale test' },
-  { id: 'microsoft', label: '06 Microsoft fit' },
-  { id: 'pilot', label: '07 Next steps' },
+  { id: 'drop-adhoc', label: '05 Drop CSV/JSON' },
+  { id: 'scale', label: '06 Scale test' },
+  { id: 'microsoft', label: '07 Microsoft fit' },
+  { id: 'pilot', label: '08 Next steps' },
 ];
+
+const SAMPLE_JSON_DROP = `[
+  { "id": "FN-101", "column1": 11.4, "column2": null, "site": "Redmond" },
+  { "id": "FN-102", "column1": 13.8, "column2": null, "site": "Bellevue" },
+  { "id": "FN-103", "column1": 21.6, "column2": "Flagged", "site": "Redmond" },
+  { "id": "FN-104", "column1": 9.2, "column2": null, "site": "Seattle" },
+  { "id": "FN-105", "column1": 16.5, "column2": "Reviewed", "site": "Bellevue" }
+]`;
 
 const DEMO_QUERIES = [
   {
@@ -130,11 +141,23 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
   // Live profiler state (Slide 4)
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
   const [profiling, setProfiling] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [slideRelId, setSlideRelId] = useState<string | null>(null);
   const [slideChartData, setSlideChartData] = useState<RelationshipChartData | null>(null);
   const [slideChartLoading, setSlideChartLoading] = useState(false);
 
-  // Live 100k benchmark state (Slide 5)
+  // Live Drop CSV/JSON ad-hoc table state (Slide 5)
+  const [dropActive, setDropActive] = useState(false);
+  const [dropError, setDropError] = useState<string | null>(null);
+  const [dropPreview, setDropPreview] = useState<{
+    tableName: string;
+    format: string;
+    columns: { key: string; label: string }[];
+    rows: (string | number | boolean | null)[][];
+    htmlSnippet: string;
+  } | null>(null);
+
+  // Live 100k benchmark state (Slide 6)
   const [benchRows, setBenchRows] = useState<BenchRow[]>([]);
   const [benchGenMs, setBenchGenMs] = useState<number | null>(null);
   const [benchRunning, setBenchRunning] = useState(false);
@@ -145,6 +168,8 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
   const [exportedPdf, setExportedPdf] = useState(false);
 
   const tablesReadyRef = useRef(false);
+  const demoInFlightRef = useRef(false);
+  const profileInFlightRef = useRef(false);
 
   const ensureDemoTables = useCallback(async (): Promise<KnownTableSummary[]> => {
     const summaries: KnownTableSummary[] = [];
@@ -191,50 +216,54 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
 
   // Automatically hydrate live demo when entering Slide 3
   useEffect(() => {
-    if (slideIdx === 2 && !demoResult && !demoLoading) {
-      void runDemoSql(demoSql);
+    if (slideIdx === 2 && !demoResult && !demoInFlightRef.current) {
+      demoInFlightRef.current = true;
+      void runDemoSql(demoSql).finally(() => {
+        demoInFlightRef.current = false;
+      });
     }
-  }, [slideIdx, demoResult, demoLoading, demoSql, runDemoSql]);
+  }, [slideIdx, demoResult, demoSql, runDemoSql]);
+
+  const loadSlideProfile = useCallback(async () => {
+    if (profileInFlightRef.current) return;
+    profileInFlightRef.current = true;
+    setProfiling(true);
+    setProfileError(null);
+    try {
+      const summaries = await ensureDemoTables();
+      const sensorSummary = summaries.find((s) => s.tableName === 'sensors');
+      const schema = (sensorSummary?.columns || []).map((c) => ({
+        name: c.name,
+        label: c.name,
+        type: c.type,
+        isNumeric: /INT|DOUBLE|FLOAT|DECIMAL|NUMERIC/i.test(c.type),
+      }));
+      const report = await profileTableInDuckDB(
+        'sensors',
+        schema,
+        sensorsDs.rows.length,
+        summaries
+      );
+      setProfileReport(report);
+      if (report.relationships.length > 0) {
+        setSlideRelId((prev) => prev || report.relationships[0].id);
+      }
+    } catch (err) {
+      setProfileError(
+        err instanceof Error ? err.message : 'Unable to profile table in DuckDB-Wasm.'
+      );
+    } finally {
+      profileInFlightRef.current = false;
+      setProfiling(false);
+    }
+  }, [ensureDemoTables, sensorsDs.rows.length]);
 
   // Automatically run live relationship profiling when entering Slide 4
   useEffect(() => {
-    if (slideIdx === 3 && !profileReport && !profiling) {
-      let cancelled = false;
-      async function loadProfile() {
-        setProfiling(true);
-        try {
-          const summaries = await ensureDemoTables();
-          const sensorSummary = summaries.find((s) => s.tableName === 'sensors');
-          const schema = (sensorSummary?.columns || []).map((c) => ({
-            name: c.name,
-            label: c.name,
-            type: c.type,
-            isNumeric: /INT|DOUBLE|FLOAT|DECIMAL|NUMERIC/i.test(c.type),
-          }));
-          const report = await profileTableInDuckDB(
-            'sensors',
-            schema,
-            sensorsDs.rows.length,
-            summaries
-          );
-          if (!cancelled) {
-            setProfileReport(report);
-            if (report.relationships.length > 0) {
-              setSlideRelId(report.relationships[0].id);
-            }
-          }
-        } catch {
-          // Keep clean empty fallback if offline
-        } finally {
-          if (!cancelled) setProfiling(false);
-        }
-      }
-      void loadProfile();
-      return () => {
-        cancelled = true;
-      };
+    if (slideIdx === 3 && !profileReport && !profileInFlightRef.current) {
+      void loadSlideProfile();
     }
-  }, [slideIdx, profileReport, profiling, ensureDemoTables, sensorsDs.rows.length]);
+  }, [slideIdx, profileReport, loadSlideProfile]);
 
   // Fetch interactive chart data for the selected relationship on Slide 4
   useEffect(() => {
@@ -258,6 +287,56 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
       cancelled = true;
     };
   }, [slideIdx, profileReport, slideRelId]);
+
+  const ingestSlideDrop = async (rawText: string, fileName?: string) => {
+    setDropError(null);
+    try {
+      const parsed = parseDataInput(rawText, fileName);
+      if (parsed.columns.length === 0 || parsed.rows.length === 0) {
+        setDropError('Include at least one header/key and one row.');
+        return;
+      }
+      const tableName = parsed.suggestedTableName || 'field_notes';
+      const objs = parsed.rows.map((row) => {
+        const obj: Record<string, string | number | boolean | null> = {};
+        parsed.columns.forEach((col, i) => {
+          obj[col.key] = row[i] ?? null;
+        });
+        return obj;
+      });
+      await loadRowsIntoDuckDB(
+        tableName,
+        parsed.columns.map((c) => ({ name: c.key, label: c.label })),
+        objs
+      );
+      const htmlSnippet = generateQueryTableHTML(tableName, parsed.columns, parsed.rows, 6);
+      setDropPreview({
+        tableName,
+        format: parsed.format.toUpperCase(),
+        columns: parsed.columns,
+        rows: parsed.rows,
+        htmlSnippet,
+      });
+    } catch (err) {
+      setDropError(err instanceof Error ? err.message : 'Unable to parse file.');
+    }
+  };
+
+  const handleSlideDropFile = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDropActive(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    if (!/\.(csv|tsv|json|jsonl|ndjson|txt)$/i.test(file.name)) {
+      setDropError('Drop a .csv, .tsv, .json, .jsonl, or .ndjson file.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      void ingestSlideDrop(typeof reader.result === 'string' ? reader.result : '', file.name);
+    };
+    reader.readAsText(file);
+  };
 
   const runLiveBenchmark = async () => {
     setBenchRunning(true);
@@ -683,7 +762,24 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                 )}
               </div>
 
-              {profiling && !profileReport ? (
+              {profileError ? (
+                <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-5 flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5 text-xs text-[#991B1B]">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-[#DC2626] mt-0.5" aria-hidden="true" />
+                    <div>
+                      <p className="font-semibold">Unable to profile table</p>
+                      <p className="font-mono mt-0.5">{profileError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadSlideProfile()}
+                    className="rounded-md border border-[#FECACA] bg-white px-3 py-1.5 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : profiling && !profileReport ? (
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   {[0, 1, 2, 3].map((idx) => (
                     <div key={idx} className="rounded-lg border border-[#E2E8F0] p-4 space-y-2">
@@ -691,6 +787,17 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                       <div className="h-3 w-full animate-pulse rounded bg-[#F1F5F9]" />
                     </div>
                   ))}
+                </div>
+              ) : !profileReport || profileReport.relationships.length === 0 ? (
+                <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-8 text-center">
+                  <p className="text-sm font-medium text-[#334155]">No statistical relationships found yet.</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadSlideProfile()}
+                    className="mt-3 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+                  >
+                    Run profiler
+                  </button>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 divide-y divide-[#E2E8F0] rounded-lg border border-[#E2E8F0] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
@@ -766,8 +873,148 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
             </div>
           )}
 
-          {/* Slide 5: Live Scale Benchmark (100k Rows) */}
+          {/* Slide 5: Ad-Hoc Drag-and-Drop CSV / JSON */}
           {slideIdx === 4 && (
+            <div className="flex flex-1 flex-col space-y-5">
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <div className="max-w-2xl space-y-1">
+                  <p className="text-xs font-semibold text-[#64748B]">Ad-hoc data exploration</p>
+                  <h2 className="text-2xl font-semibold tracking-tight text-[#0F172A] sm:text-3xl">
+                    Drop any CSV or JSON onto the omnibox
+                  </h2>
+                  <p className="text-sm text-[#475569]">
+                    Instantly converts raw files into an HTML <code className="font-mono text-xs text-[#0F172A]">&lt;table data-action=&quot;query-table&quot;&gt;</code>, infers DuckDB types, enables autocomplete &amp; charts, and exports reusable markup.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void ingestSlideDrop(SAMPLE_JSON_DROP, 'field_notes.json')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  Try sample JSON
+                </button>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropActive(true);
+                }}
+                onDragLeave={() => setDropActive(false)}
+                onDrop={handleSlideDropFile}
+                className={`rounded-lg border-2 border-dashed p-5 text-center transition-colors ${
+                  dropActive
+                    ? 'border-[#1D4ED8] bg-[#EFF6FF]'
+                    : 'border-[#CBD5E1] bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-center gap-2 text-sm text-[#334155]">
+                  <Upload className="h-4 w-4 text-[#1D4ED8]" aria-hidden="true" />
+                  <span className="font-medium">
+                    Drag &amp; drop a <code className="font-mono text-xs">.csv</code>, <code className="font-mono text-xs">.tsv</code>, <code className="font-mono text-xs">.json</code>, or <code className="font-mono text-xs">.ndjson</code> file here
+                  </span>
+                  <span className="text-xs text-[#64748B]">— zero server upload</span>
+                </div>
+              </div>
+
+              {dropError && (
+                <div className="flex items-center gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+                  <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{dropError}</span>
+                </div>
+              )}
+
+              {dropPreview ? (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                  <div className="lg:col-span-6 rounded-lg border border-[#E2E8F0] overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2 text-xs">
+                      <span className="font-mono font-semibold text-[#0F172A]">{dropPreview.tableName}</span>
+                      <span className="font-mono text-[#64748B]">
+                        {dropPreview.format} · {dropPreview.rows.length} rows
+                      </span>
+                    </div>
+                    <pre className="table-scroll max-h-56 overflow-auto bg-[#0F172A] p-3 font-mono text-[11px] leading-relaxed text-[#E2E8F0]">
+                      <code>{dropPreview.htmlSnippet}</code>
+                    </pre>
+                  </div>
+
+                  <div className="lg:col-span-6 flex flex-col justify-between rounded-lg border border-[#E2E8F0] overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2 text-xs">
+                      <span className="font-semibold text-[#0F172A]">Live HTML table</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const sql = `SELECT * FROM "${dropPreview.tableName}"`;
+                          setDemoSql(sql);
+                          setSlideIdx(2);
+                          void runDemoSql(sql);
+                        }}
+                        className="inline-flex items-center gap-1 font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                      >
+                        Query in Slide 3
+                        <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="table-scroll flex-1 overflow-auto max-h-56">
+                      <table className="w-full border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC]/50">
+                            {dropPreview.columns.map((c) => (
+                              <th key={c.key} className="px-3 py-2 font-mono font-semibold text-[#334155] whitespace-nowrap">
+                                {c.label}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#F1F5F9]">
+                          {dropPreview.rows.slice(0, 8).map((row, rIdx) => (
+                            <tr key={rIdx}>
+                              {row.map((val, cIdx) => (
+                                <td
+                                  key={cIdx}
+                                  className={`px-3 py-1.5 whitespace-nowrap ${
+                                    val === null ? 'font-mono italic text-[#94A3B8]' : 'text-[#0F172A]'
+                                  }`}
+                                >
+                                  {val === null ? 'null' : String(val)}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 border-t border-[#E2E8F0] pt-5 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <p className="font-mono text-xs font-semibold text-[#1D4ED8]">01 Parse locally</p>
+                    <p className="text-xs leading-relaxed text-[#475569]">
+                      RFC-4180 CSV/TSV parser plus JSON arrays, wrapper objects, and line-delimited NDJSON.
+                    </p>
+                  </div>
+                  <div className="space-y-1">
+                    <p className="font-mono text-xs font-semibold text-[#1D4ED8]">02 Tag &amp; load</p>
+                    <p className="text-xs leading-relaxed text-[#475569]">
+                      Emits <code className="font-mono text-[#0F172A]">data-action=&quot;query-table&quot;</code> markup and hydrates DuckDB-Wasm under the filename.
+                    </p>
+                  </div>
+                  <div className="space-y-1">
+                    <p className="font-mono text-xs font-semibold text-[#1D4ED8]">03 Explore &amp; export</p>
+                    <p className="text-xs leading-relaxed text-[#475569]">
+                      Auto-suggests values, detects cross-file joins, visualizes relationships, and copies portable HTML.
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Slide 6: Live Scale Benchmark (100k Rows) */}
+          {slideIdx === 5 && (
             <div className="flex flex-1 flex-col justify-center space-y-6">
               <div className="flex flex-wrap items-end justify-between gap-4">
                 <div className="max-w-2xl space-y-1">
@@ -844,8 +1091,8 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
             </div>
           )}
 
-          {/* Slide 6: Microsoft Ecosystem Fit */}
-          {slideIdx === 5 && (
+          {/* Slide 7: Microsoft Ecosystem Fit */}
+          {slideIdx === 6 && (
             <div className="flex flex-1 flex-col justify-center space-y-8">
               <div className="max-w-2xl space-y-2">
                 <p className="text-xs font-semibold text-[#64748B]">Strategic alignment</p>
@@ -871,8 +1118,8 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
             </div>
           )}
 
-          {/* Slide 7: Pilot Roadmap & CTA */}
-          {slideIdx === 6 && (
+          {/* Slide 8: Pilot Roadmap & CTA */}
+          {slideIdx === 7 && (
             <div className="flex flex-1 flex-col justify-center space-y-8">
               <div className="max-w-2xl space-y-2">
                 <p className="text-xs font-semibold text-[#64748B]">Proposed evaluation</p>
