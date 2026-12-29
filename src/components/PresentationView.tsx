@@ -19,10 +19,15 @@ import {
 import { getDuckDBSession } from '../lib/duckdb';
 import { exportPitchDeckPdf } from '../lib/exportPitchPdf';
 import {
+  RelationshipChartData,
+  fetchRelationshipChartData,
+} from '../lib/relationshipChart';
+import {
   QueryResult,
   executeDuckDBQuery,
   loadRowsIntoDuckDB,
 } from '../lib/queryTable';
+import { RelationshipChart } from './RelationshipChart';
 
 interface PresentationViewProps {
   onOpenWorkbench: () => void;
@@ -125,6 +130,9 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
   // Live profiler state (Slide 4)
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
   const [profiling, setProfiling] = useState(false);
+  const [slideRelId, setSlideRelId] = useState<string | null>(null);
+  const [slideChartData, setSlideChartData] = useState<RelationshipChartData | null>(null);
+  const [slideChartLoading, setSlideChartLoading] = useState(false);
 
   // Live 100k benchmark state (Slide 5)
   const [benchRows, setBenchRows] = useState<BenchRow[]>([]);
@@ -209,7 +217,12 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
             sensorsDs.rows.length,
             summaries
           );
-          if (!cancelled) setProfileReport(report);
+          if (!cancelled) {
+            setProfileReport(report);
+            if (report.relationships.length > 0) {
+              setSlideRelId(report.relationships[0].id);
+            }
+          }
         } catch {
           // Keep clean empty fallback if offline
         } finally {
@@ -222,6 +235,29 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
       };
     }
   }, [slideIdx, profileReport, profiling, ensureDemoTables, sensorsDs.rows.length]);
+
+  // Fetch interactive chart data for the selected relationship on Slide 4
+  useEffect(() => {
+    if (slideIdx !== 3 || !profileReport || profileReport.relationships.length === 0) return;
+    const target =
+      profileReport.relationships.find((r) => r.id === slideRelId) ||
+      profileReport.relationships[0];
+    let cancelled = false;
+    setSlideChartLoading(true);
+    fetchRelationshipChartData('sensors', target)
+      .then((data) => {
+        if (!cancelled) setSlideChartData(data);
+      })
+      .catch(() => {
+        if (!cancelled) setSlideChartData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setSlideChartLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slideIdx, profileReport, slideRelId]);
 
   const runLiveBenchmark = async () => {
     setBenchRunning(true);
@@ -434,7 +470,7 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                   Turn any HTML table into a local SQL engine in one attribute.
                 </h1>
                 <p className="max-w-2xl text-lg leading-relaxed text-[#475569]">
-                  QueryTable attaches DuckDB-Wasm to existing DOM tables with <code className="rounded bg-[#EFF6FF] px-2 py-0.5 font-mono text-[15px] font-medium text-[#1D4ED8]">data-action=&quot;query-table&quot;</code>—unlocking full SQL filtering, autocomplete, relationship discovery, and zero-egress analytics entirely inside the browser.
+                  omnibox-sql attaches DuckDB-Wasm to existing DOM tables with <code className="rounded bg-[#EFF6FF] px-2 py-0.5 font-mono text-[15px] font-medium text-[#1D4ED8]">data-action=&quot;query-table&quot;</code>—unlocking full SQL filtering, autocomplete, relationship discovery, and zero-egress analytics entirely inside the browser.
                 </p>
               </div>
 
@@ -491,7 +527,7 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                 </div>
 
                 <div className="space-y-4">
-                  <p className="text-sm font-semibold text-[#1D4ED8]">With QueryTable + DuckDB-Wasm</p>
+                  <p className="text-sm font-semibold text-[#1D4ED8]">With omnibox-sql + DuckDB-Wasm</p>
                   <ul className="space-y-3 text-[15px] leading-relaxed text-[#0F172A]">
                     <li className="border-b border-[#F1F5F9] pb-3">
                       One-time extraction reads existing <code className="font-mono text-xs">&lt;table&gt;</code> markup into typed columnar memory.
@@ -657,35 +693,74 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                   ))}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 divide-y divide-[#E2E8F0] rounded-lg border border-[#E2E8F0] md:grid-cols-2 md:divide-y-0">
-                  {(profileReport?.relationships ?? []).slice(0, 6).map((rel, idx) => (
-                    <div
-                      key={rel.id}
-                      className={`p-4 flex flex-col justify-between gap-2 ${
-                        idx % 2 === 1 ? 'md:border-l md:border-[#E2E8F0]' : ''
-                      } ${idx >= 2 ? 'border-t border-[#E2E8F0]' : ''}`}
-                    >
-                      <div className="space-y-1">
-                        <div className="text-xs font-mono text-[#1D4ED8] font-medium tabular-nums">
-                          {rel.evidence}
-                        </div>
-                        <p className="text-sm font-semibold text-[#0F172A]">{rel.title}</p>
-                        <p className="text-xs leading-relaxed text-[#475569]">{rel.summary}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDemoSql(rel.sql);
-                          setSlideIdx(2);
-                          void runDemoSql(rel.sql);
-                        }}
-                        className="mt-1 inline-flex w-fit items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
-                      >
-                        Run in Slide 3 demo
-                        <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 divide-y divide-[#E2E8F0] rounded-lg border border-[#E2E8F0] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+                  <div className="lg:col-span-5 divide-y divide-[#F1F5F9]">
+                    {(profileReport?.relationships ?? []).slice(0, 5).map((rel) => {
+                      const active = (slideRelId ?? profileReport?.relationships[0]?.id) === rel.id;
+                      return (
+                        <button
+                          key={rel.id}
+                          type="button"
+                          onClick={() => setSlideRelId(rel.id)}
+                          className={`block w-full p-3.5 text-left transition-colors cursor-pointer ${
+                            active ? 'bg-[#EFF6FF]/75' : 'hover:bg-[#F8FAFC]'
+                          }`}
+                        >
+                          <div className="text-[11px] font-mono text-[#1D4ED8] font-medium tabular-nums">
+                            {rel.evidence}
+                          </div>
+                          <p className="text-sm font-semibold text-[#0F172A]">{rel.title}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="lg:col-span-7 flex flex-col justify-between p-4 space-y-3">
+                    {(() => {
+                      const activeRel =
+                        profileReport?.relationships.find((r) => r.id === slideRelId) ||
+                        profileReport?.relationships[0];
+                      if (!activeRel) return null;
+                      return (
+                        <>
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-semibold text-[#0F172A]">{activeRel.title}</p>
+                              <p className="text-xs text-[#64748B]">{activeRel.summary}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDemoSql(activeRel.sql);
+                                setSlideIdx(2);
+                                void runDemoSql(activeRel.sql);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              Run in Slide 3
+                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+
+                          <div className="flex-1 flex flex-col justify-center">
+                            {slideChartLoading ? (
+                              <div className="h-44 w-full animate-pulse rounded-lg bg-[#F1F5F9]" />
+                            ) : slideChartData ? (
+                              <RelationshipChart
+                                data={slideChartData}
+                                compact
+                                onFilterSql={(sql) => {
+                                  setDemoSql(sql);
+                                  setSlideIdx(2);
+                                  void runDemoSql(sql);
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
                 </div>
               )}
             </div>
@@ -805,7 +880,7 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
                   A low-risk 3-week technical pilot
                 </h2>
                 <p className="text-[15px] leading-relaxed text-[#475569]">
-                  Because QueryTable runs purely on the client as a standard ES module, teams can validate real-world value on one internal table without changing a single backend API.
+                  Because omnibox-sql runs purely on the client as a standard ES module, teams can validate real-world value on one internal table without changing a single backend API.
                 </p>
               </div>
 

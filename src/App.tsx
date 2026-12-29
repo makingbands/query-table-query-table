@@ -27,7 +27,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'query-table.js';
+    a.download = 'omnibox-sql.js';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -45,7 +45,7 @@ export default function App() {
             onClick={() => setActiveTab('workbench')}
             className="font-display text-lg font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            QueryTable
+            omnibox-sql
           </button>
 
           {/* Zone 2: Clean single-line text navigation links */}
@@ -128,7 +128,7 @@ export default function App() {
       <footer className="print:hidden border-t border-[#E2E8F0] bg-white">
         <div className="mx-auto flex max-w-[1280px] flex-wrap items-center justify-between gap-4 px-6 py-5 text-xs text-[#64748B]">
           <span>
-            QueryTable · Runs locally in the browser with DuckDB-Wasm{engineVersion ? ` (${engineVersion})` : ''}
+            omnibox-sql · Runs locally in the browser with DuckDB-Wasm{engineVersion ? ` (${engineVersion})` : ''}
           </span>
           <button
             type="button"

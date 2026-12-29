@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/omnibox-sql/',
+    base: process.env.VITE_BASE || (process.env.GITHUB_ACTIONS ? '/omnibox-sql/' : '/'),
     plugins: [
       react(),
       tailwindcss(),

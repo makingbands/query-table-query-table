@@ -42,7 +42,7 @@ function drawChrome(doc: jsPDF, pageNum: number, totalPages: number) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(MUTED);
-  doc.text('QueryTable  ·  Browser-Native SQL for HTML Tables  ·  Prepared for Microsoft', MARGIN, SLIDE_H - 7.5);
+  doc.text('omnibox-sql  ·  Browser-Native SQL for HTML Tables  ·  Prepared for Microsoft', MARGIN, SLIDE_H - 7.5);
   doc.text(`${pageNum} / ${totalPages}`, SLIDE_W - MARGIN, SLIDE_H - 7.5, { align: 'right' });
 }
 
@@ -104,7 +104,7 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
   doc.setFontSize(12.5);
   doc.setTextColor(BODY);
   const descLines = doc.splitTextToSize(
-    'QueryTable attaches DuckDB-Wasm to existing DOM tables with data-action="query-table" — unlocking full SQL filtering, autocomplete, relationship discovery, and zero-egress analytics entirely inside the browser.',
+    'omnibox-sql attaches DuckDB-Wasm to existing DOM tables with data-action="query-table" — unlocking full SQL filtering, autocomplete, relationship discovery, and zero-egress analytics entirely inside the browser.',
     CONTENT_W - 45
   ) as string[];
   doc.text(descLines, MARGIN, afterHeroY);
@@ -172,12 +172,12 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
     }
   });
 
-  // Right: QueryTable
+  // Right: omnibox-sql
   const rightX = MARGIN + halfW + 16;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(ACCENT);
-  doc.text('With QueryTable + DuckDB-Wasm', rightX, colStartY);
+  doc.text('With omnibox-sql + DuckDB-Wasm', rightX, colStartY);
   const rightItems = [
     'One-time extraction reads existing <table> markup into typed columnar memory.',
     'An intelligent SQL omnibox suggests columns, quantiles, distinct values, and joins.',
@@ -508,5 +508,5 @@ export function exportPitchDeckPdf(payload: PitchPdfPayload): void {
   doc.setTextColor(INK);
   doc.text('<table data-action="query-table" data-table-name="telemetry">...</table>', MARGIN + 6, 133);
 
-  doc.save('QueryTable-Microsoft-Pitch-Deck.pdf');
+  doc.save('omnibox-sql-Microsoft-Pitch-Deck.pdf');
 }

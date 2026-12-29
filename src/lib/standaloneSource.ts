@@ -1,12 +1,12 @@
 /**
  * Self-contained standalone vanilla ES module source that users can download
- * as `query-table.js` and drop into any static HTML page with zero build step.
+ * as `omnibox-sql.js` and drop into any static HTML page with zero build step.
  */
 export const STANDALONE_MODULE_SOURCE = `/**
- * query-table.js — Drop-in HTML table SQL engine powered by DuckDB-Wasm
+ * omnibox-sql.js — Drop-in HTML table SQL engine powered by DuckDB-Wasm
  * Usage:
  *   <table data-action="query-table" data-table-name="sensors">...</table>
- *   <script type="module" src="./query-table.js"></script>
+ *   <script type="module" src="./omnibox-sql.js"></script>
  */
 import * as duckdb from 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev57.0/+esm';
 

@@ -1,11 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import {
   DiscoveredRelationship,
   RelationshipKind,
   TableProfileReport,
 } from '../lib/dataProfiler';
+import {
+  RelationshipChartData,
+  fetchRelationshipChartData,
+} from '../lib/relationshipChart';
 import { quoteIdentifier } from '../lib/queryTable';
+import { RelationshipChart } from './RelationshipChart';
 
 interface InsightsPanelProps {
   report: TableProfileReport | null;
@@ -34,10 +39,48 @@ function fmtStat(val: number | string | null | undefined): string {
 
 export function InsightsPanel({ report, profiling, onRunSql }: InsightsPanelProps) {
   const [activeTab, setActiveTab] = useState<InsightTab>('relationships');
+  const [selectedRelId, setSelectedRelId] = useState<string | null>(null);
+  const [chartData, setChartData] = useState<RelationshipChartData | null>(null);
+  const [chartLoading, setChartLoading] = useState<boolean>(false);
 
   const relationships = report?.relationships ?? [];
   const suggestedQueries = report?.suggestedQueries ?? [];
   const columns = report?.columns ?? [];
+
+  // Auto-select strongest relationship whenever report changes
+  useEffect(() => {
+    if (relationships.length === 0) {
+      setSelectedRelId(null);
+      setChartData(null);
+      return;
+    }
+    setSelectedRelId((prev) =>
+      prev && relationships.some((r) => r.id === prev) ? prev : relationships[0].id
+    );
+  }, [relationships]);
+
+  const selectedRel: DiscoveredRelationship | null =
+    relationships.find((r) => r.id === selectedRelId) || relationships[0] || null;
+
+  // Fetch exact DuckDB visualization data for the selected relationship
+  useEffect(() => {
+    if (!report || !selectedRel || activeTab !== 'relationships') return;
+    let cancelled = false;
+    setChartLoading(true);
+    fetchRelationshipChartData(report.tableName, selectedRel)
+      .then((data) => {
+        if (!cancelled) setChartData(data);
+      })
+      .catch(() => {
+        if (!cancelled) setChartData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setChartLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [report, selectedRel, activeTab]);
 
   const handleFilterTopValue = (colName: string, value: string, isNumeric: boolean) => {
     const literal =
@@ -102,14 +145,18 @@ export function InsightsPanel({ report, profiling, onRunSql }: InsightsPanelProp
 
       {/* Tab Content */}
       {profiling && !report ? (
-        <div className="grid grid-cols-1 divide-y divide-[#F1F5F9] md:grid-cols-2 md:divide-x md:divide-y-0">
-          {[0, 1].map((idx) => (
-            <div key={idx} className="p-5 space-y-2.5">
-              <div className="h-3.5 w-36 animate-pulse rounded bg-[#E2E8F0]" />
-              <div className="h-3 w-full animate-pulse rounded bg-[#F1F5F9]" />
-              <div className="h-3 w-2/3 animate-pulse rounded bg-[#F1F5F9]" />
-            </div>
-          ))}
+        <div className="grid grid-cols-1 divide-y divide-[#F1F5F9] md:grid-cols-12 md:divide-x md:divide-y-0">
+          <div className="md:col-span-5 p-5 space-y-3">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="space-y-1.5">
+                <div className="h-3.5 w-36 animate-pulse rounded bg-[#E2E8F0]" />
+                <div className="h-3 w-full animate-pulse rounded bg-[#F1F5F9]" />
+              </div>
+            ))}
+          </div>
+          <div className="md:col-span-7 p-5">
+            <div className="h-52 w-full animate-pulse rounded-lg bg-[#F1F5F9]" />
+          </div>
         </div>
       ) : activeTab === 'relationships' ? (
         relationships.length === 0 ? (
@@ -122,39 +169,94 @@ export function InsightsPanel({ report, profiling, onRunSql }: InsightsPanelProp
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 divide-y divide-[#F1F5F9] lg:grid-cols-2 lg:divide-x">
-            {relationships.map((rel: DiscoveredRelationship) => (
-              <div
-                key={rel.id}
-                className="flex flex-col justify-between gap-3 p-4 hover:bg-[#F8FAFC]/80 transition-colors"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B]">
-                    <span>{KIND_LABELS[rel.kind]}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono font-medium text-[#0F172A] tabular-nums">
-                      {rel.evidence}
-                    </span>
-                  </div>
-                  <p className="text-sm font-semibold text-[#0F172A]">{rel.title}</p>
-                  <p className="text-[13px] leading-relaxed text-[#475569]">{rel.summary}</p>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-[#64748B]">
-                    {rel.sql}
-                  </code>
+          <div className="grid grid-cols-1 divide-y divide-[#E2E8F0] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+            {/* Left: Selectable relationship list */}
+            <div className="lg:col-span-5 divide-y divide-[#F1F5F9] max-h-[420px] overflow-y-auto">
+              {relationships.map((rel) => {
+                const isSelected = selectedRel?.id === rel.id;
+                return (
                   <button
+                    key={rel.id}
                     type="button"
-                    onClick={() => onRunSql(rel.sql)}
-                    className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-medium text-[#0F172A] hover:border-[#93C5FD] hover:bg-[#EFF6FF] hover:text-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={() => setSelectedRelId(rel.id)}
+                    className={`block w-full p-4 text-left transition-colors cursor-pointer ${
+                      isSelected ? 'bg-[#EFF6FF]/70' : 'hover:bg-[#F8FAFC]'
+                    }`}
                   >
-                    Run query
-                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B]">
+                      <span>{KIND_LABELS[rel.kind]}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`font-mono font-medium tabular-nums ${
+                          isSelected ? 'text-[#1D4ED8]' : 'text-[#0F172A]'
+                        }`}
+                      >
+                        {rel.evidence}
+                      </span>
+                    </div>
+                    <p
+                      className={`mt-1 text-sm font-semibold ${
+                        isSelected ? 'text-[#1E3A8A]' : 'text-[#0F172A]'
+                      }`}
+                    >
+                      {rel.title}
+                    </p>
+                    <p className="mt-0.5 text-[12.5px] leading-relaxed text-[#475569]">
+                      {rel.summary}
+                    </p>
                   </button>
-                </div>
-              </div>
-            ))}
+                );
+              })}
+            </div>
+
+            {/* Right: Live DuckDB visualization */}
+            <div className="lg:col-span-7 flex flex-col justify-between p-5 space-y-4">
+              {selectedRel && (
+                <>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs text-[#64748B]">
+                        <span>{KIND_LABELS[selectedRel.kind]}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono font-semibold text-[#1D4ED8] tabular-nums">
+                          {selectedRel.evidence}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-semibold text-[#0F172A]">
+                        {selectedRel.title}
+                      </h3>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onRunSql(selectedRel.sql)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:border-[#93C5FD] hover:bg-[#EFF6FF] hover:text-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Run query
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 flex flex-col justify-center">
+                    {chartLoading ? (
+                      <div className="h-52 w-full animate-pulse rounded-lg bg-[#F1F5F9]" />
+                    ) : chartData ? (
+                      <RelationshipChart data={chartData} onFilterSql={onRunSql} />
+                    ) : (
+                      <div className="rounded-lg bg-[#F8FAFC] px-4 py-10 text-center text-xs text-[#64748B]">
+                        Chart preview unavailable for this relationship. Click <strong>Run query</strong> to inspect rows directly.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border-t border-[#F1F5F9] pt-3">
+                    <code className="block truncate font-mono text-[11px] text-[#64748B]">
+                      {selectedRel.sql}
+                    </code>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         )
       ) : activeTab === 'queries' ? (

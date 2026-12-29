@@ -23,7 +23,7 @@ const QUICK_START_SNIPPET = `<!-- 1. Mark any existing HTML table -->
 </table>
 
 <!-- 2. Load the standalone ES module -->
-<script type="module" src="./query-table.js"></script>`;
+<script type="module" src="./omnibox-sql.js"></script>`;
 
 const ATTRIBUTES = [
   {
@@ -84,7 +84,7 @@ export function ModuleDocsView({ onDownloadModule }: ModuleDocsViewProps) {
           Drop-in module API
         </h1>
         <p className="text-[15px] leading-relaxed text-[#475569]">
-          Use <code className="font-mono text-[13px] text-[#0F172A]">query-table.js</code> in any static HTML page, CMS template, or server-rendered app with zero build step. It automatically converts HTML tables into in-memory DuckDB-Wasm tables.
+          Use <code className="font-mono text-[13px] text-[#0F172A]">omnibox-sql.js</code> in any static HTML page, CMS template, or server-rendered app with zero build step. It automatically converts HTML tables into in-memory DuckDB-Wasm tables.
         </p>
       </div>
 
@@ -145,7 +145,7 @@ export function ModuleDocsView({ onDownloadModule }: ModuleDocsViewProps) {
       <section className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-[#0F172A]">Standalone source (query-table.js)</h2>
+            <h2 className="text-sm font-semibold text-[#0F172A]">Standalone source (omnibox-sql.js)</h2>
           </div>
           <div className="flex items-center gap-2">
             <button
