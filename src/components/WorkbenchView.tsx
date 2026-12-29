@@ -1,0 +1,985 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  RotateCcw,
+  Search,
+  Upload,
+} from 'lucide-react';
+import { DATASETS, DatasetDefinition } from '../data/datasets';
+import { parseDelimitedText } from '../lib/csv';
+import {
+  KnownTableSummary,
+  TableProfileReport,
+  profileTableInDuckDB,
+} from '../lib/dataProfiler';
+import {
+  ColumnSchema,
+  QueryResult,
+  executeDuckDBQuery,
+  loadRowsIntoDuckDB,
+  queryResultToCSV,
+  quoteIdentifier,
+  sanitizeIdentifier,
+} from '../lib/queryTable';
+import { SQLSuggestion, getSQLSuggestions } from '../lib/sqlAutocomplete';
+import { InsightsPanel } from './InsightsPanel';
+
+interface WorkbenchViewProps {
+  onEngineVersion?: (version: string) => void;
+}
+
+const PAGE_SIZE = 25;
+
+const SUGGESTION_KIND_LABEL: Record<SQLSuggestion['kind'], string> = {
+  column: 'column',
+  value: 'value',
+  clause: 'sql',
+  aggregate: 'aggregate',
+  operator: 'operator',
+  table: 'table',
+  template: 'filter',
+};
+
+export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
+  const [activeDatasetId, setActiveDatasetId] = useState<string>(DATASETS[0].id);
+  const [customDataset, setCustomDataset] = useState<DatasetDefinition | null>(null);
+  const [showImportPanel, setShowImportPanel] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [customTableName, setCustomTableName] = useState('custom_data');
+  const [importError, setImportError] = useState<string | null>(null);
+
+  const [sqlInput, setSqlInput] = useState<string>('SELECT * FROM table');
+  const [cursorPos, setCursorPos] = useState<number>(19);
+  const [isInputFocused, setIsInputFocused] = useState<boolean>(false);
+  const [dismissedSuggest, setDismissedSuggest] = useState<boolean>(false);
+  const [highlightIdx, setHighlightIdx] = useState<number>(0);
+
+  const [queryHistory, setQueryHistory] = useState<string[]>([]);
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+
+  const [schema, setSchema] = useState<ColumnSchema[]>([]);
+  const [knownTables, setKnownTables] = useState<KnownTableSummary[]>([]);
+  const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
+  const [profiling, setProfiling] = useState<boolean>(false);
+
+  const [loadedRowCount, setLoadedRowCount] = useState<number>(0);
+  const [loadDurationMs, setLoadDurationMs] = useState<number>(0);
+  const [result, setResult] = useState<QueryResult | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [running, setRunning] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [page, setPage] = useState(0);
+  const [sortState, setSortState] = useState<{ column: string; dir: 'ASC' | 'DESC' } | null>(null);
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  const omniboxContainerRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
+  const preloadedRef = useRef(false);
+  const knownTablesRef = useRef<KnownTableSummary[]>([]);
+
+  const activeDataset = useMemo<DatasetDefinition>(() => {
+    if (activeDatasetId === 'custom' && customDataset) return customDataset;
+    return DATASETS.find((d) => d.id === activeDatasetId) || DATASETS[0];
+  }, [activeDatasetId, customDataset]);
+
+  const labelMap = useMemo(() => {
+    return new Map(activeDataset.columns.map((c) => [c.key, c.label]));
+  }, [activeDataset]);
+
+  // Compute live context-aware SQL suggestions
+  const suggestions = useMemo<SQLSuggestion[]>(() => {
+    if (!isInputFocused || dismissedSuggest || !profileReport) return [];
+    return getSQLSuggestions(
+      sqlInput,
+      cursorPos,
+      activeDataset.tableName,
+      profileReport.columns,
+      knownTables
+    );
+  }, [isInputFocused, dismissedSuggest, profileReport, sqlInput, cursorPos, activeDataset.tableName, knownTables]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [suggestions]);
+
+  // Close autocomplete dropdown when clicking outside the omnibox
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (omniboxContainerRef.current && !omniboxContainerRef.current.contains(e.target as Node)) {
+        setIsInputFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, []);
+
+  const runQuery = useCallback(
+    async (sql: string, datasetOverride?: DatasetDefinition, keepHistory = true) => {
+      const ds = datasetOverride || activeDataset;
+      const map = new Map(ds.columns.map((c) => [c.key, c.label]));
+      setRunning(true);
+      setError(null);
+      setDismissedSuggest(true);
+      try {
+        const res = await executeDuckDBQuery(sql, ds.tableName, map);
+        setResult(res);
+        setPage(0);
+        if (keepHistory && sql.trim()) {
+          setQueryHistory((prev) =>
+            prev[0] === sql.trim() ? prev : [sql.trim(), ...prev].slice(0, 25)
+          );
+          setHistoryIdx(-1);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRunning(false);
+      }
+    },
+    [activeDataset]
+  );
+
+  // Hydrate dataset (+ preload sibling datasets once for cross-table JOIN discovery) & run live profiling
+  useEffect(() => {
+    const seq = ++loadSeqRef.current;
+    let cancelled = false;
+
+    async function hydrate() {
+      setLoading(true);
+      setProfiling(true);
+      setError(null);
+      setSortState(null);
+      setPage(0);
+
+      try {
+        let summaries: KnownTableSummary[] = [];
+
+        if (!preloadedRef.current) {
+          for (const ds of DATASETS) {
+            const objs = ds.rows.map((row) => {
+              const obj: Record<string, string | number | boolean | null> = {};
+              ds.columns.forEach((col, i) => {
+                obj[col.key] = row[i] ?? null;
+              });
+              return obj;
+            });
+            const loadedOther = await loadRowsIntoDuckDB(
+              ds.tableName,
+              ds.columns.map((c) => ({ name: c.key, label: c.label })),
+              objs
+            );
+            summaries.push({
+              tableName: ds.tableName,
+              columns: loadedOther.schema.map((s) => ({ name: s.name, type: s.type })),
+            });
+          }
+          preloadedRef.current = true;
+          knownTablesRef.current = summaries;
+          if (!cancelled && seq === loadSeqRef.current) {
+            setKnownTables(summaries);
+          }
+        } else {
+          summaries = knownTablesRef.current;
+        }
+
+        const rowObjects = activeDataset.rows.map((row) => {
+          const obj: Record<string, string | number | boolean | null> = {};
+          activeDataset.columns.forEach((col, i) => {
+            obj[col.key] = row[i] ?? null;
+          });
+          return obj;
+        });
+
+        const cols = activeDataset.columns.map((c) => ({ name: c.key, label: c.label }));
+        const loaded = await loadRowsIntoDuckDB(activeDataset.tableName, cols, rowObjects);
+
+        if (cancelled || seq !== loadSeqRef.current) return;
+
+        // Track custom tables alongside built-ins for cross-table join detection
+        const updatedSummaries = [
+          ...summaries.filter((t) => t.tableName !== activeDataset.tableName),
+          {
+            tableName: activeDataset.tableName,
+            columns: loaded.schema.map((s) => ({ name: s.name, type: s.type })),
+          },
+        ];
+        knownTablesRef.current = updatedSummaries;
+        setKnownTables(updatedSummaries);
+
+        setSchema(loaded.schema);
+        setLoadedRowCount(activeDataset.rows.length);
+        setLoadDurationMs(loaded.loadMs);
+
+        const initialSql = 'SELECT * FROM table';
+        setSqlInput(initialSql);
+        setCursorPos(initialSql.length);
+
+        const res = await executeDuckDBQuery(initialSql, activeDataset.tableName, labelMap);
+        if (cancelled || seq !== loadSeqRef.current) return;
+
+        setResult(res);
+        setLoading(false);
+
+        if (onEngineVersion) {
+          const vRes = await executeDuckDBQuery('SELECT version() AS v', activeDataset.tableName);
+          const vVal = vRes.rows[0]?.[0];
+          if (vVal) onEngineVersion(String(vVal));
+        }
+
+        // Run DuckDB profiling & relationship discovery immediately after table renders
+        const report = await profileTableInDuckDB(
+          activeDataset.tableName,
+          loaded.schema,
+          activeDataset.rows.length,
+          updatedSummaries
+        );
+        if (!cancelled && seq === loadSeqRef.current) {
+          setProfileReport(report);
+        }
+      } catch (err) {
+        if (cancelled || seq !== loadSeqRef.current) return;
+        setError(
+          err instanceof Error
+            ? `Unable to initialize DuckDB-Wasm: ${err.message}`
+            : 'Unable to initialize DuckDB-Wasm.'
+        );
+        setLoading(false);
+      } finally {
+        if (!cancelled && seq === loadSeqRef.current) {
+          setProfiling(false);
+        }
+      }
+    }
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDataset, labelMap, onEngineVersion]);
+
+  const applySuggestion = (s: SQLSuggestion) => {
+    const start = s.replaceStart ?? cursorPos;
+    const end = s.replaceEnd ?? cursorPos;
+    const before = sqlInput.slice(0, start);
+    const after = sqlInput.slice(end);
+    const needsSpaceAfter =
+      after.length === 0 && !s.insertText.endsWith(' ') && !s.insertText.endsWith(')');
+    const nextText = `${before}${s.insertText}${needsSpaceAfter ? ' ' : ''}${after}`;
+    const nextCursor = before.length + s.insertText.length + (needsSpaceAfter ? 1 : 0);
+
+    setSqlInput(nextText);
+    setCursorPos(nextCursor);
+    setDismissedSuggest(false);
+    setHighlightIdx(0);
+
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setSortState(null);
+    void runQuery(sqlInput);
+  };
+
+  const handleReset = () => {
+    const defaultSql = 'SELECT * FROM table';
+    setSqlInput(defaultSql);
+    setCursorPos(defaultSql.length);
+    setSortState(null);
+    void runQuery(defaultSql, undefined, false);
+  };
+
+  const handleRunSuggestedSql = (sql: string) => {
+    setSqlInput(sql);
+    setCursorPos(sql.length);
+    setSortState(null);
+    void runQuery(sql);
+    inputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleSortColumn = (colName: string) => {
+    const nextDir: 'ASC' | 'DESC' =
+      sortState && sortState.column === colName && sortState.dir === 'ASC' ? 'DESC' : 'ASC';
+    setSortState({ column: colName, dir: nextDir });
+
+    const baseSql = sqlInput.trim().replace(/;+\s*$/, '');
+    const hasGroupOrAgg = /\b(GROUP\s+BY|JOIN|COUNT\s*\(|SUM\s*\(|AVG\s*\(|MAX\s*\(|MIN\s*\()/i.test(baseSql);
+    let nextSql: string;
+
+    if (!hasGroupOrAgg && !/\bLIMIT\b/i.test(baseSql)) {
+      const withoutOrder = baseSql.replace(/\s+ORDER\s+BY\s+[\s\S]*$/i, '');
+      nextSql = `${withoutOrder} ORDER BY ${quoteIdentifier(colName)} ${nextDir}`;
+    } else {
+      nextSql = `SELECT * FROM (${baseSql}) AS _qt ORDER BY ${quoteIdentifier(colName)} ${nextDir}`;
+    }
+
+    setSqlInput(nextSql);
+    setCursorPos(nextSql.length);
+    void runQuery(nextSql, undefined, false);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const dropdownOpen = suggestions.length > 0 && isInputFocused && !dismissedSuggest;
+
+    if (dropdownOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setHighlightIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setHighlightIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const picked = suggestions[highlightIdx];
+        if (picked) applySuggestion(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedSuggest(true);
+        return;
+      }
+    }
+
+    if (e.key === 'ArrowUp' && !dropdownOpen && queryHistory.length > 0) {
+      e.preventDefault();
+      const next = Math.min(historyIdx + 1, queryHistory.length - 1);
+      setHistoryIdx(next);
+      setSqlInput(queryHistory[next]);
+      setCursorPos(queryHistory[next].length);
+    } else if (e.key === 'ArrowDown' && !dropdownOpen) {
+      e.preventDefault();
+      if (historyIdx <= 0) {
+        setHistoryIdx(-1);
+        setSqlInput('SELECT * FROM table');
+        setCursorPos(19);
+      } else {
+        const next = historyIdx - 1;
+        setHistoryIdx(next);
+        setSqlInput(queryHistory[next]);
+        setCursorPos(queryHistory[next].length);
+      }
+    } else if (e.key === ' ' && e.ctrlKey) {
+      e.preventDefault();
+      setIsInputFocused(true);
+      setDismissedSuggest(false);
+    }
+  };
+
+  const syncCursor = (el: HTMLInputElement | null) => {
+    if (!el) return;
+    setCursorPos(el.selectionStart ?? el.value.length);
+  };
+
+  const handleCopySql = async () => {
+    try {
+      await navigator.clipboard.writeText(sqlInput);
+      setCopiedSql(true);
+      window.setTimeout(() => setCopiedSql(false), 1600);
+    } catch {
+      // Clipboard API may be blocked in restricted iframes
+    }
+  };
+
+  const handleExportCSV = () => {
+    if (!result) return;
+    const csv = queryResultToCSV(result);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeDataset.tableName}-query.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const ingestCSVText = (raw: string, suggestedName?: string) => {
+    setImportError(null);
+    const parsed = parseDelimitedText(raw);
+    if (parsed.columns.length === 0 || parsed.rows.length === 0) {
+      setImportError('Provide at least one header row and one data row (CSV or TSV).');
+      return;
+    }
+
+    const cleanName = sanitizeIdentifier(suggestedName || customTableName || 'custom_data', 0);
+    const firstCol = parsed.columns[0].key;
+    const newDs: DatasetDefinition = {
+      id: 'custom',
+      name: cleanName,
+      tableName: cleanName,
+      description: `Imported locally in browser (${parsed.rows.length.toLocaleString()} rows · ${parsed.columns.length} columns).`,
+      columns: parsed.columns,
+      rows: parsed.rows,
+      presets: [
+        { label: 'Select all', sql: 'SELECT * FROM table' },
+        { label: 'First 10 rows', sql: 'SELECT * FROM table LIMIT 10' },
+        { label: 'Row count', sql: 'SELECT COUNT(*) AS total_rows FROM table' },
+        {
+          label: `Filter ${firstCol} IS NULL`,
+          sql: `SELECT * FROM table WHERE ${quoteIdentifier(firstCol)} IS NULL`,
+        },
+      ],
+    };
+    setCustomDataset(newDs);
+    setActiveDatasetId('custom');
+    setShowImportPanel(false);
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      const baseName = file.name.replace(/\.[^.]+$/, '');
+      ingestCSVText(text, baseName);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const totalPages = result ? Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE)) : 1;
+  const currentPage = Math.min(page, totalPages - 1);
+  const pageRows = result
+    ? result.rows.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE)
+    : [];
+
+  return (
+    <div className="space-y-6">
+      {/* Intro Heading + Dataset Switcher */}
+      <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+        <div className="max-w-2xl space-y-2">
+          <h1 className="text-3xl font-semibold tracking-tight text-[#0F172A] sm:text-[2.25rem] sm:leading-[1.12]">
+            Full SQL for any HTML table, right in the browser.
+          </h1>
+          <p className="text-[15px] leading-relaxed text-[#475569]">
+            Attach <code className="rounded bg-[#E2E8F0]/70 px-1.5 py-0.5 text-[13px] font-medium text-[#0F172A]">data-action=&quot;query-table&quot;</code> to load DOM rows into DuckDB-Wasm once, then autocomplete columns, values, joins, and aggregates locally.
+          </p>
+        </div>
+
+        {/* Segmented Dataset Switcher */}
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F1F5F9] p-1">
+          {DATASETS.map((ds) => {
+            const active = activeDatasetId === ds.id;
+            return (
+              <button
+                key={ds.id}
+                type="button"
+                onClick={() => {
+                  setActiveDatasetId(ds.id);
+                  setShowImportPanel(false);
+                }}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-white text-[#0F172A] shadow-xs'
+                    : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                {ds.name}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              if (customDataset && !showImportPanel) {
+                setActiveDatasetId('custom');
+              } else {
+                setShowImportPanel((v) => !v);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeDatasetId === 'custom' || showImportPanel
+                ? 'bg-white text-[#1D4ED8] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Import CSV
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible CSV Import Panel */}
+      {showImportPanel && (
+        <section className="rounded-xl border border-[#CBD5E1] bg-white p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#0F172A]">Import local CSV or TSV data</h2>
+              <p className="text-xs text-[#64748B]">
+                Parsed in memory and loaded directly into DuckDB-Wasm. Nothing is uploaded to a server.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,.tsv,.txt"
+                onChange={handleFileUpload}
+                className="sr-only"
+                id="qt-csv-file"
+              />
+              <label
+                htmlFor="qt-csv-file"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Choose file
+              </label>
+              <button
+                type="button"
+                onClick={() => setShowImportPanel(false)}
+                className="rounded-md px-2.5 py-1.5 text-xs font-medium text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="flex-1 space-y-1">
+              <label htmlFor="qt-paste-area" className="text-xs font-medium text-[#334155]">
+                Or paste CSV rows
+              </label>
+              <textarea
+                id="qt-paste-area"
+                rows={4}
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                placeholder={'id,column1,column2,region\n1,12.4,,west\n2,18.9,verified,east\n3,9.2,,north'}
+                className="w-full rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] p-2.5 font-mono text-xs text-[#0F172A] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
+              />
+            </div>
+            <div className="flex flex-col gap-2 sm:w-52">
+              <label htmlFor="qt-custom-name" className="text-xs font-medium text-[#334155]">
+                Table name
+              </label>
+              <input
+                id="qt-custom-name"
+                type="text"
+                value={customTableName}
+                onChange={(e) => setCustomTableName(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs text-[#0F172A] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15"
+              />
+              <button
+                type="button"
+                onClick={() => ingestCSVText(pasteText, customTableName)}
+                className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Load into DuckDB
+              </button>
+            </div>
+          </div>
+          {importError && (
+            <div className="flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]">
+              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{importError}</span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Main Query Surface (Single-Elevation Container) */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white">
+        {/* Omnibox Area with Live Context-Aware Auto-Suggest */}
+        <div className="border-b border-[#E2E8F0] p-4 space-y-3">
+          <div ref={omniboxContainerRef} className="relative">
+            <form onSubmit={handleSubmit} className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div className="flex flex-1 items-center gap-2.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3.5 py-2.5 focus-within:border-[#1D4ED8] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#1D4ED8]/15 transition-colors">
+                <Search className="h-4 w-4 shrink-0 text-[#64748B]" aria-hidden="true" />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={sqlInput}
+                  onChange={(e) => {
+                    setSqlInput(e.target.value);
+                    setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                    setDismissedSuggest(false);
+                  }}
+                  onFocus={(e) => {
+                    setIsInputFocused(true);
+                    setDismissedSuggest(false);
+                    syncCursor(e.currentTarget);
+                  }}
+                  onClick={(e) => syncCursor(e.currentTarget)}
+                  onKeyUp={(e) => {
+                    if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      syncCursor(e.currentTarget);
+                    }
+                  }}
+                  onKeyDown={handleKeyDown}
+                  spellCheck={false}
+                  autoComplete="off"
+                  role="combobox"
+                  aria-expanded={suggestions.length > 0 && isInputFocused && !dismissedSuggest}
+                  aria-controls="qt-sql-suggestions"
+                  aria-label="SQL query omnibox"
+                  placeholder="SELECT * FROM table WHERE column1 <= 13.8 AND column2 IS NULL"
+                  className="w-full min-w-0 bg-transparent font-mono text-[13px] text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  disabled={loading || running}
+                  className="rounded-lg bg-[#1D4ED8] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {running ? 'Running…' : 'Run SQL'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  disabled={loading || running}
+                  title="Reset query to SELECT * FROM table"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-xs font-medium text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Reset
+                </button>
+              </div>
+            </form>
+
+            {/* Auto-Suggest Dropdown */}
+            {suggestions.length > 0 && isInputFocused && !dismissedSuggest && (
+              <div
+                id="qt-sql-suggestions"
+                role="listbox"
+                aria-label="SQL suggestions"
+                className="absolute left-0 right-0 sm:right-44 z-30 mt-1.5 overflow-hidden rounded-lg border border-[#CBD5E1] bg-white shadow-lg"
+              >
+                <ul className="max-h-72 overflow-y-auto divide-y divide-[#F1F5F9]">
+                  {suggestions.map((s, idx) => {
+                    const active = idx === highlightIdx;
+                    return (
+                      <li key={s.id} role="option" aria-selected={active}>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applySuggestion(s);
+                          }}
+                          onMouseEnter={() => setHighlightIdx(idx)}
+                          className={`flex w-full items-center justify-between gap-4 px-3.5 py-2 text-left transition-colors cursor-pointer ${
+                            active ? 'bg-[#EFF6FF] text-[#1E3A8A]' : 'hover:bg-[#F8FAFC] text-[#0F172A]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="font-mono text-[12.5px] font-medium truncate">
+                              {s.label}
+                            </span>
+                            <span className="text-[11px] text-[#64748B] shrink-0">
+                              {SUGGESTION_KIND_LABEL[s.kind]}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-[#64748B] truncate shrink-0 max-w-[45%]">
+                            {s.detail}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="flex items-center justify-between border-t border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-1.5 text-[11px] text-[#64748B]">
+                  <span>Context suggestions from {activeDataset.tableName} profile</span>
+                  <span className="font-mono">↑↓ · Tab accept · Esc close</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Preset Query Buttons */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <span className="text-xs text-[#64748B]">Try:</span>
+            {activeDataset.presets.map((preset) => {
+              const isCurrent = sqlInput.trim() === preset.sql.trim();
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => handleRunSuggestedSql(preset.sql)}
+                  disabled={loading}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isCurrent
+                      ? 'border-[#93C5FD] bg-[#EFF6FF] text-[#1D4ED8]'
+                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-[#CBD5E1] hover:bg-[#F1F5F9]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* SQL Error Alert */}
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-[#991B1B]"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]" aria-hidden="true" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="font-semibold">SQL query error</p>
+                <p className="font-mono break-words leading-relaxed">{error}</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Unboxed Metadata & Action Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC]/60 px-4 py-2.5 text-xs text-[#64748B]">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+            <span className="font-medium text-[#0F172A]">{activeDataset.tableName}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {loading
+                ? 'Loading DuckDB-Wasm…'
+                : `${loadedRowCount.toLocaleString()} loaded (${loadDurationMs.toFixed(1)} ms)`}
+            </span>
+            {result && !loading && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#0F172A]">
+                  {result.rowCount.toLocaleString()} returned
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{result.durationMs.toFixed(2)} ms</span>
+              </>
+            )}
+            {result?.rewrittenAlias && !loading && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-sans text-[#475569]">
+                  alias <code className="font-mono text-[#0F172A]">table</code> →{' '}
+                  <code className="font-mono text-[#0F172A]">{activeDataset.tableName}</code>
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopySql}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[#475569] hover:bg-[#E2E8F0]/60 hover:text-[#0F172A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {copiedSql ? (
+                <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {copiedSql ? 'Copied' : 'Copy SQL'}
+            </button>
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              disabled={!result || result.rowCount === 0}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[#475569] hover:bg-[#E2E8F0]/60 hover:text-[#0F172A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Export CSV
+            </button>
+          </div>
+        </div>
+
+        {/* Real HTML Table */}
+        <div className="table-scroll overflow-x-auto">
+          <table
+            data-action="query-table"
+            data-table-name={activeDataset.tableName}
+            className="w-full border-collapse text-left text-[13px]"
+          >
+            <thead>
+              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC]">
+                {(result?.columns ?? schema).map((col) => {
+                  const isSorted = sortState?.column === col.name;
+                  return (
+                    <th
+                      key={col.name}
+                      scope="col"
+                      className={`px-4 py-2.5 font-medium text-[#334155] whitespace-nowrap select-none ${
+                        col.isNumeric ? 'text-right' : 'text-left'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSortColumn(col.name)}
+                        className={`group inline-flex items-center gap-1.5 hover:text-[#0F172A] transition-colors cursor-pointer ${
+                          col.isNumeric ? 'flex-row-reverse' : ''
+                        }`}
+                      >
+                        <span className="font-mono text-xs font-semibold">{col.label}</span>
+                        <span className="font-mono text-[11px] font-normal text-[#94A3B8]">
+                          {col.type}
+                        </span>
+                        {isSorted ? (
+                          sortState.dir === 'ASC' ? (
+                            <ArrowUp className="h-3 w-3 text-[#1D4ED8]" aria-hidden="true" />
+                          ) : (
+                            <ArrowDown className="h-3 w-3 text-[#1D4ED8]" aria-hidden="true" />
+                          )
+                        ) : (
+                          <ArrowUpDown
+                            className="h-3 w-3 text-[#CBD5E1] opacity-0 group-hover:opacity-100 transition-opacity"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F1F5F9]">
+              {loading ? (
+                Array.from({ length: 8 }).map((_, idx) => (
+                  <tr key={idx} className="h-10">
+                    {activeDataset.columns.map((col) => (
+                      <td key={col.key} className="px-4 py-2.5">
+                        <div className="h-3.5 w-20 animate-pulse rounded bg-[#E2E8F0]" />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              ) : result && pageRows.length > 0 ? (
+                pageRows.map((row, rIdx) => (
+                  <tr
+                    key={`${currentPage}-${rIdx}`}
+                    className="h-10 hover:bg-[#F8FAFC] transition-colors"
+                  >
+                    {result.columns.map((col, cIdx) => {
+                      const val = row[cIdx];
+                      if (val === null || val === undefined) {
+                        return (
+                          <td
+                            key={col.name}
+                            data-null="true"
+                            className={`px-4 py-2 font-mono text-xs italic text-[#94A3B8] whitespace-nowrap ${
+                              col.isNumeric ? 'text-right' : 'text-left'
+                            }`}
+                          >
+                            null
+                          </td>
+                        );
+                      }
+                      return (
+                        <td
+                          key={col.name}
+                          className={`px-4 py-2 text-[#0F172A] whitespace-nowrap ${
+                            col.isNumeric
+                              ? 'text-right font-mono tabular-nums text-[12.5px]'
+                              : 'text-left'
+                          }`}
+                        >
+                          {String(val)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td
+                    colSpan={Math.max(1, (result?.columns ?? activeDataset.columns).length)}
+                    className="px-4 py-12 text-center"
+                  >
+                    <p className="text-sm font-medium text-[#334155]">
+                      No rows matched your SQL query.
+                    </p>
+                    <p className="mt-1 text-xs text-[#64748B]">
+                      Adjust your <code className="font-mono">WHERE</code> predicate or reset to show all loaded rows.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="mt-4 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+                    >
+                      Reset query
+                    </button>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Schema + Pagination Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] px-4 py-3 text-xs text-[#64748B]">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="font-medium text-[#475569]">Schema:</span>
+            {schema.map((col, idx) => (
+              <span key={col.name} className="font-mono">
+                <span className="text-[#0F172A]">{col.name}</span>{' '}
+                <span className="text-[#94A3B8]">{col.type}</span>
+                {idx < schema.length - 1 && (
+                  <span className="ml-2 text-[#CBD5E1]" aria-hidden="true">
+                    ·
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+
+          {result && result.rows.length > PAGE_SIZE && (
+            <div className="flex items-center gap-2 font-mono tabular-nums shrink-0">
+              <span>
+                Page {currentPage + 1} of {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                disabled={currentPage === 0}
+                aria-label="Previous page"
+                className="rounded border border-[#CBD5E1] p-1 text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                disabled={currentPage >= totalPages - 1}
+                aria-label="Next page"
+                className="rounded border border-[#CBD5E1] p-1 text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Discovered Data Relationships, Complex Query Ideas & Column Profiles */}
+      <InsightsPanel
+        report={profileReport}
+        profiling={profiling}
+        onRunSql={handleRunSuggestedSql}
+      />
+    </div>
+  );
+}

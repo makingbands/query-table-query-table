@@ -1,0 +1,6 @@
+{
+  "name": "QueryTable",
+  "description": "Drop-in HTML table SQL engine powered by DuckDB-Wasm. Add data-action=\"query-table\" to any table for instant browser-native SQL filtering, sorting, and aggregation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
