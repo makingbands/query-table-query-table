@@ -107,8 +107,9 @@ export async function profileTableInDuckDB(
     };
   }
 
-  // 1. Compute per-column statistics in DuckDB-Wasm
-  for (const col of schema) {
+  // 1. Compute per-column statistics in DuckDB-Wasm (bounded for wide 200+ col tables)
+  const colsToProfile = schema.slice(0, 48);
+  for (const col of colsToProfile) {
     const qCol = quoteIdentifier(col.name);
     try {
       if (col.isNumeric) {
@@ -230,11 +231,12 @@ export async function profileTableInDuckDB(
   const nullableCols = columns.filter((c) => c.nullCount > 0 && c.nullCount < rowCount);
   const idLikeCol = columns.find((c) => c.distinctCount === rowCount && !c.isNumeric) || columns[0];
 
-  // 2. Pairwise Pearson correlation across numeric columns
-  for (let i = 0; i < numericCols.length; i++) {
-    for (let j = i + 1; j < numericCols.length; j++) {
-      const a = numericCols[i];
-      const b = numericCols[j];
+  // 2. Pairwise Pearson correlation across bounded numeric columns
+  const corrCandidates = numericCols.slice(0, 10);
+  for (let i = 0; i < corrCandidates.length; i++) {
+    for (let j = i + 1; j < corrCandidates.length; j++) {
+      const a = corrCandidates[i];
+      const b = corrCandidates[j];
       try {
         const res = await executeDuckDBQuery(
           `SELECT CORR(${quoteIdentifier(a.name)}, ${quoteIdentifier(b.name)}) AS r,
@@ -367,12 +369,13 @@ export async function profileTableInDuckDB(
     }
   }
 
-  // 5. Functional dependencies (does col A uniquely determine col B?)
-  for (let i = 0; i < categoricalCols.length; i++) {
-    for (let j = 0; j < categoricalCols.length; j++) {
+  // 5. Functional dependencies (bounded so wide tables stay responsive)
+  const fdCandidates = categoricalCols.slice(0, 8);
+  for (let i = 0; i < fdCandidates.length; i++) {
+    for (let j = 0; j < fdCandidates.length; j++) {
       if (i === j) continue;
-      const parent = categoricalCols[i];
-      const child = categoricalCols[j];
+      const parent = fdCandidates[i];
+      const child = fdCandidates[j];
       if (parent.distinctCount <= child.distinctCount) continue;
       try {
         const res = await executeDuckDBQuery(
@@ -408,7 +411,7 @@ export async function profileTableInDuckDB(
   // 6. Cross-table join discovery against other loaded tables in DuckDB-Wasm
   for (const other of otherTables) {
     if (other.tableName === tableName) continue;
-    for (const myCol of columns) {
+    for (const myCol of columns.slice(0, 32)) {
       if (myCol.isNumeric && myCol.distinctCount > 100) continue;
       const matchCol = other.columns.find(
         (oc) => oc.name === myCol.name && oc.type === myCol.type

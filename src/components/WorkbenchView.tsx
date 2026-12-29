@@ -32,6 +32,11 @@ import {
   quoteIdentifier,
   sanitizeIdentifier,
 } from '../lib/queryTable';
+import {
+  BackgroundQueryCompiler,
+  QueueSnapshot,
+  matchQueuedQueries,
+} from '../lib/queryQueue';
 import { SQLSuggestion, getSQLSuggestions } from '../lib/sqlAutocomplete';
 import { InsightsPanel } from './InsightsPanel';
 
@@ -49,6 +54,7 @@ const SUGGESTION_KIND_LABEL: Record<SQLSuggestion['kind'], string> = {
   operator: 'operator',
   table: 'table',
   template: 'filter',
+  queued: 'queued',
 };
 
 export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
@@ -74,6 +80,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const [knownTables, setKnownTables] = useState<KnownTableSummary[]>([]);
   const [profileReport, setProfileReport] = useState<TableProfileReport | null>(null);
   const [profiling, setProfiling] = useState<boolean>(false);
+  const [queueSnapshot, setQueueSnapshot] = useState<QueueSnapshot | null>(null);
 
   const [loadedRowCount, setLoadedRowCount] = useState<number>(0);
   const [loadDurationMs, setLoadDurationMs] = useState<number>(0);
@@ -93,6 +100,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const loadSeqRef = useRef(0);
   const preloadedRef = useRef(false);
   const knownTablesRef = useRef<KnownTableSummary[]>([]);
+  const compilerRef = useRef<BackgroundQueryCompiler | null>(null);
 
   const activeDataset = useMemo<DatasetDefinition>(() => {
     const customMatch = customDatasets.find((d) => d.id === activeDatasetId);
@@ -104,7 +112,54 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     return new Map(activeDataset.columns.map((c) => [c.key, c.label]));
   }, [activeDataset]);
 
-  // Compute live context-aware SQL suggestions
+  // Initialize the slow-clock background query compiler once and yield on hidden tabs
+  useEffect(() => {
+    const compiler = new BackgroundQueryCompiler({ tickIntervalMs: 1500 });
+    compilerRef.current = compiler;
+    const unsubscribe = compiler.subscribe((snap) => {
+      setQueueSnapshot(snap);
+    });
+    const onVisibility = () => {
+      compiler.setTabHidden(document.visibilityState === 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+      compiler.destroy();
+      compilerRef.current = null;
+    };
+  }, []);
+
+  // Automatically pause background compilation while foreground queries or profiling run
+  useEffect(() => {
+    compilerRef.current?.setBusy(loading || running || profiling);
+  }, [loading, running, profiling]);
+
+  // Configure candidate plan when a fresh table profile finishes
+  useEffect(() => {
+    if (!profileReport || profileReport.tableName !== activeDataset.tableName) return;
+    compilerRef.current?.configure({
+      tableName: profileReport.tableName,
+      rowCount: profileReport.rowCount,
+      profiles: profileReport.columns,
+      otherTables: knownTablesRef.current,
+      totalColumnCount: schema.length || profileReport.columns.length,
+    });
+  }, [profileReport, activeDataset.tableName, schema.length]);
+
+  // Compute live context-aware SQL suggestions + token-matched full queued queries
+  const queuedMatches = useMemo(() => {
+    if (!isInputFocused || dismissedSuggest || !queueSnapshot || queueSnapshot.queue.length === 0) {
+      return [];
+    }
+    return matchQueuedQueries(sqlInput, queueSnapshot.queue, {
+      minOverlapTokens: 2,
+      minOverlapRatio: 0.5,
+      limit: 4,
+    });
+  }, [isInputFocused, dismissedSuggest, queueSnapshot, sqlInput]);
+
   const suggestions = useMemo<SQLSuggestion[]>(() => {
     if (!isInputFocused || dismissedSuggest || !profileReport) return [];
     return getSQLSuggestions(
@@ -112,9 +167,19 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
       cursorPos,
       activeDataset.tableName,
       profileReport.columns,
-      knownTables
+      knownTables,
+      queuedMatches
     );
-  }, [isInputFocused, dismissedSuggest, profileReport, sqlInput, cursorPos, activeDataset.tableName, knownTables]);
+  }, [
+    isInputFocused,
+    dismissedSuggest,
+    profileReport,
+    sqlInput,
+    cursorPos,
+    activeDataset.tableName,
+    knownTables,
+    queuedMatches,
+  ]);
 
   useEffect(() => {
     setHighlightIdx(0);
@@ -147,6 +212,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
             prev[0] === sql.trim() ? prev : [sql.trim(), ...prev].slice(0, 25)
           );
           setHistoryIdx(-1);
+          compilerRef.current?.recordUserQuery(sql, ds.tableName);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -276,18 +342,24 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   }, [activeDataset, labelMap, onEngineVersion]);
 
   const applySuggestion = (s: SQLSuggestion) => {
+    if (s.kind === 'queued' && s.queueId) {
+      compilerRef.current?.recordSuggestionUsed(s.queueId);
+    }
     const start = s.replaceStart ?? cursorPos;
     const end = s.replaceEnd ?? cursorPos;
     const before = sqlInput.slice(0, start);
     const after = sqlInput.slice(end);
     const needsSpaceAfter =
-      after.length === 0 && !s.insertText.endsWith(' ') && !s.insertText.endsWith(')');
+      s.kind !== 'queued' &&
+      after.length === 0 &&
+      !s.insertText.endsWith(' ') &&
+      !s.insertText.endsWith(')');
     const nextText = `${before}${s.insertText}${needsSpaceAfter ? ' ' : ''}${after}`;
     const nextCursor = before.length + s.insertText.length + (needsSpaceAfter ? 1 : 0);
 
     setSqlInput(nextText);
     setCursorPos(nextCursor);
-    setDismissedSuggest(false);
+    setDismissedSuggest(s.kind === 'queued');
     setHighlightIdx(0);
 
     requestAnimationFrame(() => {
@@ -828,15 +900,26 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
                             active ? 'bg-[#EFF6FF] text-[#1E3A8A]' : 'hover:bg-[#F8FAFC] text-[#0F172A]'
                           }`}
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <span className="font-mono text-[12.5px] font-medium truncate">
-                              {s.label}
-                            </span>
-                            <span className="text-[11px] text-[#64748B] shrink-0">
-                              {SUGGESTION_KIND_LABEL[s.kind]}
-                            </span>
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`font-mono text-[12.5px] font-medium truncate ${
+                                  s.kind === 'queued' ? 'text-[#1E3A8A]' : ''
+                                }`}
+                              >
+                                {s.label}
+                              </span>
+                              <span className="text-[11px] text-[#64748B] shrink-0">
+                                {SUGGESTION_KIND_LABEL[s.kind]}
+                              </span>
+                            </div>
+                            {s.kind === 'queued' && s.matchedTokens && s.matchedTokens.length > 0 && (
+                              <p className="font-mono text-[10.5px] text-[#64748B] truncate">
+                                matched: {s.matchedTokens.join(', ')}
+                              </p>
+                            )}
                           </div>
-                          <span className="font-mono text-[11px] text-[#64748B] truncate shrink-0 max-w-[45%]">
+                          <span className="font-mono text-[11px] text-[#64748B] truncate shrink-0 max-w-[40%]">
                             {s.detail}
                           </span>
                         </button>
@@ -844,8 +927,12 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
                     );
                   })}
                 </ul>
-                <div className="flex items-center justify-between border-t border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-1.5 text-[11px] text-[#64748B]">
-                  <span>Context suggestions from {activeDataset.tableName} profile</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-1.5 text-[11px] text-[#64748B]">
+                  <span className="font-mono tabular-nums">
+                    {queueSnapshot && queueSnapshot.queueSize > 0
+                      ? `${activeDataset.tableName} · ${queueSnapshot.queueSize} queued · ${queueSnapshot.prunedCount} pruned`
+                      : `Context suggestions from ${activeDataset.tableName} profile`}
+                  </span>
                   <span className="font-mono">↑↓ · Tab accept · Esc close</span>
                 </div>
               </div>
@@ -1130,11 +1217,27 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         </div>
       </section>
 
-      {/* Discovered Data Relationships, Complex Query Ideas & Column Profiles */}
+      {/* Discovered Data Relationships, Complex Query Ideas, Background Queue & Column Profiles */}
       <InsightsPanel
         report={profileReport}
         profiling={profiling}
         onRunSql={handleRunSuggestedSql}
+        queueSnapshot={queueSnapshot}
+        onQueuePauseToggle={() => {
+          const c = compilerRef.current;
+          if (!c || !queueSnapshot) return;
+          if (queueSnapshot.status === 'paused') c.resume();
+          else c.pause();
+        }}
+        onQueueStep={() => {
+          void compilerRef.current?.stepOnce();
+        }}
+        onQueueClear={() => {
+          compilerRef.current?.clear();
+        }}
+        onQueueIntervalChange={(ms) => {
+          compilerRef.current?.setTickInterval(ms);
+        }}
       />
     </div>
   );

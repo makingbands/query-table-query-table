@@ -1,4 +1,5 @@
 import { ColumnProfile, KnownTableSummary } from './dataProfiler';
+import { QueueMatch, STRATEGY_LABELS } from './queryQueue';
 import { quoteIdentifier } from './queryTable';
 
 export type SuggestionKind =
@@ -8,7 +9,8 @@ export type SuggestionKind =
   | 'aggregate'
   | 'operator'
   | 'table'
-  | 'template';
+  | 'template'
+  | 'queued';
 
 export interface SQLSuggestion {
   id: string;
@@ -21,6 +23,11 @@ export interface SQLSuggestion {
   /** If true, replaces text before cursor starting at `replaceStart` */
   replaceStart?: number;
   replaceEnd?: number;
+  /** Optional provenance metadata for queued full-query suggestions */
+  queueId?: string;
+  matchedTokens?: string[];
+  source?: 'compiler' | 'user';
+  reuseCount?: number;
 }
 
 const CLAUSE_KEYWORDS = [
@@ -92,13 +99,42 @@ export function getSQLSuggestions(
   cursor: number,
   tableName: string,
   profiles: ColumnProfile[],
-  otherTables: KnownTableSummary[] = []
+  otherTables: KnownTableSummary[] = [],
+  queuedMatches: QueueMatch[] = []
 ): SQLSuggestion[] {
   const safeCursor = Math.max(0, Math.min(cursor, sql.length));
   const before = sql.slice(0, safeCursor);
   const { start, end, token } = getActiveWordBounds(sql, safeCursor);
   const needle = token.replace(/^['"]/, '').toLowerCase();
   const suggestions: SQLSuggestion[] = [];
+
+  // Surface matched full queries from the background queue first with explicit token evidence
+  const queuedSuggestions: SQLSuggestion[] = queuedMatches.map((m) => {
+    const pct = `${m.matchedTokens.length}/${m.inputTokenCount} tokens`;
+    const origin = m.entry.source === 'user' ? 'reused' : STRATEGY_LABELS[m.entry.strategy];
+    return {
+      id: `queued-${m.entry.id}`,
+      label: m.entry.sql,
+      insertText: m.entry.sql,
+      kind: 'queued',
+      detail: `${origin} · ${pct}`,
+      replaceFullToken: true,
+      replaceStart: 0,
+      replaceEnd: sql.length,
+      queueId: m.entry.id,
+      matchedTokens: m.matchedTokens,
+      source: m.entry.source,
+      reuseCount: m.entry.reuseCount,
+    };
+  });
+
+  const finalize = (tokenItems: SQLSuggestion[]) => {
+    if (queuedSuggestions.length === 0) {
+      return tokenItems.slice(0, 10);
+    }
+    const maxTokenItems = Math.max(4, 10 - queuedSuggestions.length);
+    return [...queuedSuggestions, ...tokenItems.slice(0, maxTokenItems)];
+  };
 
   const push = (item: Omit<SQLSuggestion, 'replaceStart' | 'replaceEnd'>) => {
     if (needle && !item.label.toLowerCase().includes(needle) && !item.insertText.toLowerCase().includes(needle)) {
@@ -142,7 +178,7 @@ export function getSQLSuggestions(
         detail: shared.length > 0 ? `Shared key: ${shared.join(', ')}` : `${ot.columns.length} columns`,
       });
     });
-    return suggestions.slice(0, 10);
+    return finalize(suggestions);
   }
 
   // Case 2: Right after `<col> =`, `<col> !=`, `<col> <=`, `<col> >=`, `<col> <`, `<col> >`, `<col> LIKE`, `<col> ILIKE`
@@ -187,7 +223,7 @@ export function getSQLSuggestions(
           detail: `${tv.count} row${tv.count === 1 ? '' : 's'} in ${col.name}`,
         });
       });
-      if (suggestions.length > 0) return suggestions.slice(0, 10);
+      if (suggestions.length > 0) return finalize(suggestions);
     }
   }
 
@@ -254,7 +290,7 @@ export function getSQLSuggestions(
           detail: op.detail,
         });
       });
-      return suggestions.slice(0, 10);
+      return finalize(suggestions);
     }
   }
 
@@ -266,7 +302,7 @@ export function getSQLSuggestions(
     if (endsWithCol) {
       push({ id: 'ord-desc', label: 'DESC', insertText: 'DESC', kind: 'clause', detail: 'Highest values first' });
       push({ id: 'ord-asc', label: 'ASC', insertText: 'ASC', kind: 'clause', detail: 'Lowest values first' });
-      return suggestions;
+      return finalize(suggestions);
     }
   }
 
@@ -383,5 +419,5 @@ export function getSQLSuggestions(
     });
   }
 
-  return suggestions.slice(0, 10);
+  return finalize(suggestions);
 }
