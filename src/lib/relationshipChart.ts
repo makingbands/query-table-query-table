@@ -229,11 +229,14 @@ export async function fetchRelationshipChartData(
   }
 
   if (rel.kind === 'cross_table_join' && rel.columns.length >= 1) {
-    // Parse "join-<left>-<right>-<key>" cleanly from rel.id
-    const parts = rel.id.split('-');
     const joinKey = rel.columns[0];
-    const leftTable = parts[1] || tableName;
-    const rightTable = parts[2] || '';
+    let leftTable = rel.joinTables?.[0] ?? '';
+    let rightTable = rel.joinTables?.[1] ?? '';
+    if (!leftTable || !rightTable) {
+      const parts = rel.id.split('-');
+      leftTable = parts[1] || tableName;
+      rightTable = parts[2] || '';
+    }
     if (!rightTable) return null;
 
     const qKey = quoteIdentifier(joinKey);

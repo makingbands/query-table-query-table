@@ -1,3 +1,4 @@
+import * as duckdb from '@duckdb/duckdb-wasm';
 import { getDuckDBSession } from './duckdb';
 
 export interface ColumnSchema {
@@ -15,6 +16,24 @@ export interface QueryResult {
   rowCount: number;
   durationMs: number;
   rewrittenAlias: boolean;
+}
+
+export interface PagedQueryResult extends QueryResult {
+  page: number;
+  pageSize: number;
+  pagedInDuckDB: boolean;
+}
+
+export interface LoadedFileTable {
+  tableName: string;
+  schema: ColumnSchema[];
+  rowCount: number;
+  loadMs: number;
+  fileBytes: number;
+  format: 'csv' | 'tsv' | 'json' | 'parquet';
+  method: 'stream_handle';
+  storageMode: 'view' | 'table';
+  sourceFileCount?: number;
 }
 
 export interface ExtractedTable {
@@ -469,6 +488,535 @@ export async function executeDuckDBQuery(
     rowCount,
     durationMs,
     rewrittenAlias,
+  };
+}
+
+const VIEWPORT_VIEW_NAME = '__qt_viewport';
+
+function isViewableSelectSQL(sql: string): boolean {
+  const trimmed = sql.trim().replace(/;+\s*$/, '');
+  if (!trimmed) return false;
+  // Exclude multi-statement SQL and non-SELECT statements
+  if (trimmed.includes(';')) return false;
+  if (!/^(SELECT|WITH|VALUES|FROM)\b/i.test(trimmed)) return false;
+  return true;
+}
+
+function extractArrowRows(arrowTable: {
+  schema: { fields: { name: string; type: { toString: () => string } }[] };
+  numRows: number;
+  getChildAt: (index: number) => { get: (row: number) => unknown } | null;
+}, labelMap?: Map<string, string>): {
+  columns: ColumnSchema[];
+  rows: (string | number | boolean | null)[][];
+} {
+  const fields = arrowTable.schema.fields;
+  const columns: ColumnSchema[] = fields.map((field) => {
+    const typeStr = field.type.toString();
+    return {
+      name: field.name,
+      label: labelMap?.get(field.name) || field.name,
+      type: simplifyTypeLabel(typeStr),
+      isNumeric: isNumericArrowType(typeStr),
+    };
+  });
+
+  const colVectors = fields.map((_, idx) => arrowTable.getChildAt(idx));
+  const rowCount = arrowTable.numRows;
+  const rows: (string | number | boolean | null)[][] = new Array(rowCount);
+
+  for (let r = 0; r < rowCount; r++) {
+    const rowArr = new Array<string | number | boolean | null>(fields.length);
+    for (let c = 0; c < fields.length; c++) {
+      const vec = colVectors[c];
+      const val = vec ? vec.get(r) : null;
+      rowArr[c] = normalizeArrowValue(val, fields[c].type.toString());
+    }
+    rows[r] = rowArr;
+  }
+
+  return { columns, rows };
+}
+
+function detectFileFormat(fileName: string): LoadedFileTable['format'] {
+  const lowerName = fileName.toLowerCase();
+  if (lowerName.endsWith('.parquet')) return 'parquet';
+  if (lowerName.endsWith('.tsv')) return 'tsv';
+  if (lowerName.endsWith('.json') || lowerName.endsWith('.jsonl') || lowerName.endsWith('.ndjson')) {
+    return 'json';
+  }
+  return 'csv';
+}
+
+function buildReaderExpr(format: LoadedFileTable['format'], paths: string[]): string {
+  const quotedPaths = paths.map((p) => `'${p.replace(/'/g, "''")}'`);
+  const target = quotedPaths.length === 1 ? quotedPaths[0] : `[${quotedPaths.join(', ')}]`;
+  if (format === 'parquet') {
+    return `read_parquet(${target})`;
+  }
+  if (format === 'tsv') {
+    return `read_csv_auto(${target}, delim='\t', ignore_errors=true)`;
+  }
+  if (format === 'json') {
+    return `read_json_auto(${target}, sample_size=-1)`;
+  }
+  return `read_csv_auto(${target}, ignore_errors=true)`;
+}
+
+const ZERO_COPY_VIEW_THRESHOLD_BYTES = 2 * 1024 * 1024;
+
+// Keep track of virtual handles backing zero-copy views so we never drop an active handle
+// while its view is still open, and cleanly replace older handles on re-registration.
+const activeViewHandles = new Map<string, string[]>();
+
+async function cleanupOldViewHandles(tableName: string): Promise<void> {
+  const prev = activeViewHandles.get(tableName);
+  if (!prev || prev.length === 0) return;
+  const { db } = await getDuckDBSession();
+  for (const h of prev) {
+    try {
+      await db.dropFile(h);
+    } catch {
+      // Ignore cleanup errors for already-dropped handles
+    }
+  }
+  activeViewHandles.delete(tableName);
+}
+
+/**
+ * Registers a browser File handle directly with DuckDB-Wasm (`BROWSER_FILEREADER`).
+ * Uses a zero-copy `VIEW` for Parquet files and large CSV/TSV files (>= 2 MB) so
+ * DuckDB pushes WHERE filters and column projections directly into file slices on disk.
+ */
+export async function loadFileIntoDuckDB(
+  file: File,
+  overrideTableName?: string,
+  options: { storageMode?: 'auto' | 'view' | 'table' } = {}
+): Promise<LoadedFileTable> {
+  const { db, conn } = await getDuckDBSession();
+  const start = performance.now();
+
+  const baseName = overrideTableName || file.name.replace(/\.[^.]+$/, '') || 'streamed_data';
+  const tableName = sanitizeIdentifier(baseName, 0);
+  const quoted = quoteIdentifier(tableName);
+  const format = detectFileFormat(file.name);
+  const requestedMode = options.storageMode ?? 'auto';
+  const useZeroCopyView =
+    requestedMode === 'view' ||
+    (requestedMode === 'auto' &&
+      (format === 'parquet' ||
+        ((format === 'csv' || format === 'tsv') && file.size >= ZERO_COPY_VIEW_THRESHOLD_BYTES)));
+
+  await cleanupOldViewHandles(tableName);
+
+  const ext = format;
+  const virtualName = `__qt_stream_${tableName}_${Date.now()}.${ext}`;
+
+  await db.registerFileHandle(
+    virtualName,
+    file,
+    duckdb.DuckDBDataProtocol.BROWSER_FILEREADER,
+    true
+  );
+
+  const readerExpr = buildReaderExpr(format, [virtualName]);
+  let storageMode: 'view' | 'table' = 'table';
+
+  try {
+    if (useZeroCopyView) {
+      // Drop any conflicting TABLE before creating a VIEW of the same name
+      await conn.query(`DROP TABLE IF EXISTS ${quoted}`);
+      await conn.query(`CREATE OR REPLACE VIEW ${quoted} AS SELECT * FROM ${readerExpr}`);
+      storageMode = 'view';
+      activeViewHandles.set(tableName, [virtualName]);
+    } else {
+      await conn.query(`DROP VIEW IF EXISTS ${quoted}`);
+      await conn.query(`CREATE OR REPLACE TABLE ${quoted} AS SELECT * FROM ${readerExpr}`);
+      storageMode = 'table';
+    }
+  } catch (err) {
+    // Release handle immediately on failure
+    try {
+      await db.dropFile(virtualName);
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  } finally {
+    if (storageMode === 'table') {
+      try {
+        await db.dropFile(virtualName);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  const descResult = await conn.query(`DESCRIBE ${quoted}`);
+  const descRows = descResult.toArray();
+  const schema: ColumnSchema[] = descRows.map((row) => {
+    const name = String(row.column_name);
+    const rawType = String(row.column_type);
+    return {
+      name,
+      label: name,
+      type: simplifyTypeLabel(rawType),
+      isNumeric: isNumericArrowType(rawType),
+    };
+  });
+
+  const countRes = await conn.query(`SELECT COUNT(*) AS n FROM ${quoted}`);
+  const rowCount = Number(countRes.toArray()[0]?.n ?? 0);
+
+  return {
+    tableName,
+    schema,
+    rowCount,
+    loadMs: performance.now() - start,
+    fileBytes: file.size,
+    format,
+    method: 'stream_handle',
+    storageMode,
+    sourceFileCount: 1,
+  };
+}
+
+/**
+ * Registers multiple matching-format shard files (e.g., jan.csv, feb.csv, mar.csv
+ * or Parquet partitions) and reads them in ONE streaming DuckDB batch union pass.
+ */
+export async function loadFilesBatchUnionIntoDuckDB(
+  files: File[],
+  overrideTableName?: string
+): Promise<LoadedFileTable> {
+  if (files.length === 0) {
+    throw new Error('No files supplied for batch union.');
+  }
+  if (files.length === 1) {
+    return loadFileIntoDuckDB(files[0], overrideTableName);
+  }
+
+  const { db, conn } = await getDuckDBSession();
+  const start = performance.now();
+  const format = detectFileFormat(files[0].name);
+  const baseName =
+    overrideTableName ||
+    `${files[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || 'batch'}_union`;
+  const tableName = sanitizeIdentifier(baseName, 0);
+  const quoted = quoteIdentifier(tableName);
+
+  await cleanupOldViewHandles(tableName);
+
+  const virtualNames: string[] = [];
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+  const useZeroCopyView = format === 'parquet' || (format !== 'json' && totalBytes >= ZERO_COPY_VIEW_THRESHOLD_BYTES);
+
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const vName = `__qt_batch_${tableName}_${Date.now()}_${i}.${format}`;
+      await db.registerFileHandle(
+        vName,
+        files[i],
+        duckdb.DuckDBDataProtocol.BROWSER_FILEREADER,
+        true
+      );
+      virtualNames.push(vName);
+    }
+
+    const readerExpr = buildReaderExpr(format, virtualNames);
+    if (useZeroCopyView) {
+      await conn.query(`DROP TABLE IF EXISTS ${quoted}`);
+      await conn.query(`CREATE OR REPLACE VIEW ${quoted} AS SELECT * FROM ${readerExpr}`);
+      activeViewHandles.set(tableName, virtualNames);
+    } else {
+      await conn.query(`DROP VIEW IF EXISTS ${quoted}`);
+      await conn.query(`CREATE OR REPLACE TABLE ${quoted} AS SELECT * FROM ${readerExpr}`);
+    }
+  } catch (err) {
+    for (const vName of virtualNames) {
+      try {
+        await db.dropFile(vName);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    throw err;
+  } finally {
+    if (!useZeroCopyView) {
+      for (const vName of virtualNames) {
+        try {
+          await db.dropFile(vName);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    }
+  }
+
+  const descResult = await conn.query(`DESCRIBE ${quoted}`);
+  const schema: ColumnSchema[] = descResult.toArray().map((row) => {
+    const name = String(row.column_name);
+    const rawType = String(row.column_type);
+    return {
+      name,
+      label: name,
+      type: simplifyTypeLabel(rawType),
+      isNumeric: isNumericArrowType(rawType),
+    };
+  });
+
+  const countRes = await conn.query(`SELECT COUNT(*) AS n FROM ${quoted}`);
+  const rowCount = Number(countRes.toArray()[0]?.n ?? 0);
+
+  return {
+    tableName,
+    schema,
+    rowCount,
+    loadMs: performance.now() - start,
+    fileBytes: totalBytes,
+    format,
+    method: 'stream_handle',
+    storageMode: useZeroCopyView ? 'view' : 'table',
+    sourceFileCount: files.length,
+  };
+}
+
+/**
+ * Executes a SQL query backed by a DuckDB temporary view so only the active
+ * viewport slice (`LIMIT pageSize OFFSET page * pageSize`) is ever materialized
+ * into JavaScript memory — keeping 250k+ row renders nearly instant.
+ */
+export async function executePagedDuckDBQuery(
+  rawSql: string,
+  tableName: string,
+  pageSize: number,
+  page = 0,
+  labelMap?: Map<string, string>
+): Promise<PagedQueryResult> {
+  const { conn } = await getDuckDBSession();
+  const { executedSql, rewrittenAlias } = prepareSQL(rawSql, tableName);
+
+  if (!isViewableSelectSQL(executedSql)) {
+    const direct = await executeDuckDBQuery(rawSql, tableName, labelMap);
+    return {
+      ...direct,
+      page: 0,
+      pageSize: Math.max(pageSize, direct.rowCount),
+      pagedInDuckDB: false,
+    };
+  }
+
+  const start = performance.now();
+  try {
+    await conn.query(`CREATE OR REPLACE TEMP VIEW ${VIEWPORT_VIEW_NAME} AS ${executedSql}`);
+    const countRes = await conn.query(`SELECT COUNT(*) AS n FROM ${VIEWPORT_VIEW_NAME}`);
+    const totalRowCount = Number(countRes.toArray()[0]?.n ?? 0);
+
+    const totalPages = Math.max(1, Math.ceil(totalRowCount / pageSize));
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const offset = safePage * pageSize;
+
+    const sliceTable = await conn.query(
+      `SELECT * FROM ${VIEWPORT_VIEW_NAME} LIMIT ${pageSize} OFFSET ${offset}`
+    );
+    const { columns, rows } = extractArrowRows(sliceTable, labelMap);
+    const durationMs = performance.now() - start;
+
+    return {
+      sql: rawSql.trim() || executedSql,
+      executedSql,
+      columns,
+      rows,
+      rowCount: totalRowCount,
+      durationMs,
+      rewrittenAlias,
+      page: safePage,
+      pageSize,
+      pagedInDuckDB: true,
+    };
+  } catch {
+    // Fallback for valid DuckDB statements that cannot be wrapped inside a VIEW (e.g. PRAGMA/CTE edge cases)
+    const direct = await executeDuckDBQuery(rawSql, tableName, labelMap);
+    return {
+      ...direct,
+      page: 0,
+      pageSize: Math.max(pageSize, direct.rowCount),
+      pagedInDuckDB: false,
+    };
+  }
+}
+
+/**
+ * Fetches a single page slice from the active DuckDB viewport view without
+ * re-running COUNT(*) or materializing the full result set in JavaScript.
+ */
+export async function fetchViewportPage(
+  page: number,
+  pageSize: number,
+  labelMap?: Map<string, string>
+): Promise<{
+  columns: ColumnSchema[];
+  rows: (string | number | boolean | null)[][];
+  durationMs: number;
+}> {
+  const { conn } = await getDuckDBSession();
+  const offset = Math.max(0, page) * pageSize;
+  const start = performance.now();
+  const sliceTable = await conn.query(
+    `SELECT * FROM ${VIEWPORT_VIEW_NAME} LIMIT ${pageSize} OFFSET ${offset}`
+  );
+  const { columns, rows } = extractArrowRows(sliceTable, labelMap);
+  return {
+    columns,
+    rows,
+    durationMs: performance.now() - start,
+  };
+}
+
+/**
+ * Exports the active DuckDB viewport view natively inside C++/Wasm using `COPY ... TO`
+ * so CSV, NDJSON, and compressed Parquet exports never concatenate giant JS strings.
+ */
+export async function exportViewportNative(
+  format: 'csv' | 'parquet' | 'ndjson'
+): Promise<{
+  blob: Blob;
+  extension: string;
+  byteLength: number;
+  durationMs: number;
+}> {
+  const { db, conn } = await getDuckDBSession();
+  const start = performance.now();
+  const ext = format === 'parquet' ? 'parquet' : format === 'ndjson' ? 'ndjson' : 'csv';
+  const outName = `__qt_export_${Date.now()}.${ext}`;
+  const safeOut = outName.replace(/'/g, "''");
+
+  const copyClause =
+    format === 'parquet'
+      ? `(FORMAT PARQUET, COMPRESSION ZSTD)`
+      : format === 'ndjson'
+        ? `(FORMAT JSON)`
+        : `(FORMAT CSV, HEADER)`;
+
+  try {
+    await conn.query(`COPY (SELECT * FROM ${VIEWPORT_VIEW_NAME}) TO '${safeOut}' ${copyClause}`);
+    const buffer = await db.copyFileToBuffer(outName);
+    const copyBytes = new Uint8Array(buffer.byteLength);
+    copyBytes.set(buffer);
+    const mime =
+      format === 'parquet'
+        ? 'application/octet-stream'
+        : format === 'ndjson'
+          ? 'application/x-ndjson;charset=utf-8'
+          : 'text/csv;charset=utf-8';
+    return {
+      blob: new Blob([copyBytes], { type: mime }),
+      extension: ext,
+      byteLength: copyBytes.byteLength,
+      durationMs: performance.now() - start,
+    };
+  } finally {
+    try {
+      await db.dropFile(outName);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+/**
+ * Streams rows from the active DuckDB viewport view via Arrow record batches
+ * into Blob chunks (zero single-string join doubling in V8).
+ */
+export async function exportViewportToCSV(maxRows = 250000): Promise<{
+  csv: string;
+  exportedRows: number;
+}> {
+  const { conn } = await getDuckDBSession();
+  const escape = (val: string | number | boolean | null): string => {
+    if (val === null || val === undefined) return '';
+    const s = String(val);
+    if (/[",\n\r]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+
+  const parts: string[] = [];
+  let headerWritten = false;
+  let exportedRows = 0;
+
+  const reader = await conn.send(`SELECT * FROM ${VIEWPORT_VIEW_NAME} LIMIT ${maxRows}`);
+  for await (const batch of reader) {
+    const fields = batch.schema.fields;
+    if (!headerWritten) {
+      parts.push(fields.map((f) => escape(f.name)).join(',') + '\n');
+      headerWritten = true;
+    }
+    const vectors = fields.map((_, idx) => batch.getChildAt(idx));
+    const chunkLines = new Array<string>(batch.numRows);
+    for (let r = 0; r < batch.numRows; r++) {
+      const cells = new Array<string>(fields.length);
+      for (let c = 0; c < fields.length; c++) {
+        const val = vectors[c] ? vectors[c]!.get(r) : null;
+        cells[c] = escape(normalizeArrowValue(val, fields[c].type.toString()));
+      }
+      chunkLines[r] = cells.join(',');
+      exportedRows++;
+    }
+    parts.push(chunkLines.join('\n') + '\n');
+  }
+
+  return { csv: parts.join(''), exportedRows };
+}
+
+/**
+ * Generates a synthetic high-row-count table natively inside DuckDB-Wasm
+ * (zero JS array allocation) for testing streaming viewport paging on 100k rows.
+ */
+export async function loadSyntheticLargeTableInDuckDB(
+  tableName = 'telemetry_100k',
+  rowCount = 100000
+): Promise<{
+  tableName: string;
+  schema: ColumnSchema[];
+  rowCount: number;
+  loadMs: number;
+}> {
+  const { conn } = await getDuckDBSession();
+  const quoted = quoteIdentifier(tableName);
+  const start = performance.now();
+
+  await conn.query(`
+    CREATE OR REPLACE TABLE ${quoted} AS
+    SELECT
+      i AS row_id,
+      TIMESTAMP '2026-12-01 00:00:00' + to_minutes(i) AS recorded_at,
+      ['north', 'south', 'east', 'west'][1 + (i % 4)] AS region,
+      ['nominal', 'warning', 'alert'][1 + (CASE WHEN i % 37 = 0 THEN 2 WHEN i % 11 = 0 THEN 1 ELSE 0 END)] AS status,
+      ROUND(14.0 + 6.5 * SIN(2 * PI() * i / 1440.0) + (i % 17) * 0.25, 2) AS temperature,
+      ROUND(45.0 + 12.0 * COS(2 * PI() * i / 720.0) + (i % 13) * 0.3, 2) AS humidity_pct,
+      CASE WHEN i % 9 = 0 THEN NULL ELSE 'cal-' || CAST(i % 40 AS VARCHAR) END AS calibration_note
+    FROM range(${rowCount}) AS t(i)
+  `);
+
+  const descResult = await conn.query(`DESCRIBE ${quoted}`);
+  const schema: ColumnSchema[] = descResult.toArray().map((row) => {
+    const name = String(row.column_name);
+    const rawType = String(row.column_type);
+    return {
+      name,
+      label: name,
+      type: simplifyTypeLabel(rawType),
+      isNumeric: isNumericArrowType(rawType),
+    };
+  });
+
+  return {
+    tableName,
+    schema,
+    rowCount,
+    loadMs: performance.now() - start,
   };
 }
 

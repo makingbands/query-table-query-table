@@ -25,9 +25,16 @@ import {
 } from '../lib/dataProfiler';
 import {
   ColumnSchema,
-  QueryResult,
+  PagedQueryResult,
   executeDuckDBQuery,
+  executePagedDuckDBQuery,
+  exportViewportNative,
+  exportViewportToCSV,
+  fetchViewportPage,
+  loadFileIntoDuckDB,
+  loadFilesBatchUnionIntoDuckDB,
   loadRowsIntoDuckDB,
+  loadSyntheticLargeTableInDuckDB,
   queryResultToCSV,
   quoteIdentifier,
   sanitizeIdentifier,
@@ -57,10 +64,33 @@ const SUGGESTION_KIND_LABEL: Record<SQLSuggestion['kind'], string> = {
   queued: 'queued',
 };
 
+interface StreamTableEntry {
+  id: string;
+  name: string;
+  tableName: string;
+  schema: ColumnSchema[];
+  rowCount: number;
+  loadMs: number;
+  fileBytes?: number;
+  format: 'csv' | 'tsv' | 'json' | 'parquet' | 'synthetic';
+  storageMode?: 'view' | 'table';
+  sourceFileCount?: number;
+  presets: { label: string; sql: string }[];
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const [activeDatasetId, setActiveDatasetId] = useState<string>(DATASETS[0].id);
   const [customDatasets, setCustomDatasets] = useState<DatasetDefinition[]>([]);
+  const [streamTables, setStreamTables] = useState<StreamTableEntry[]>([]);
   const [showImportPanel, setShowImportPanel] = useState(false);
+  const [ingestingFile, setIngestingFile] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [customTableName, setCustomTableName] = useState('custom_data');
   const [importError, setImportError] = useState<string | null>(null);
@@ -84,12 +114,15 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
 
   const [loadedRowCount, setLoadedRowCount] = useState<number>(0);
   const [loadDurationMs, setLoadDurationMs] = useState<number>(0);
-  const [result, setResult] = useState<QueryResult | null>(null);
+  const [pageFetchMs, setPageFetchMs] = useState<number | null>(null);
+  const [result, setResult] = useState<PagedQueryResult | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [running, setRunning] = useState<boolean>(false);
+  const [paging, setPaging] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
   const [copiedHtml, setCopiedHtml] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<'csv' | 'parquet' | 'ndjson' | null>(null);
   const [page, setPage] = useState(0);
   const [sortState, setSortState] = useState<{ column: string; dir: 'ASC' | 'DESC' } | null>(null);
 
@@ -101,16 +134,51 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   const preloadedRef = useRef(false);
   const knownTablesRef = useRef<KnownTableSummary[]>([]);
   const compilerRef = useRef<BackgroundQueryCompiler | null>(null);
+  const dropTimerRef = useRef<number | null>(null);
 
-  const activeDataset = useMemo<DatasetDefinition>(() => {
+  const showDropNotice = useCallback((message: string, ttlMs = 7000) => {
+    if (dropTimerRef.current !== null) {
+      window.clearTimeout(dropTimerRef.current);
+    }
+    setDropNotice(message);
+    dropTimerRef.current = window.setTimeout(() => {
+      setDropNotice(null);
+      dropTimerRef.current = null;
+    }, ttlMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (dropTimerRef.current !== null) {
+        window.clearTimeout(dropTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeStreamTable = useMemo<StreamTableEntry | null>(() => {
+    return streamTables.find((t) => t.id === activeDatasetId) || null;
+  }, [activeDatasetId, streamTables]);
+
+  const activeDataset = useMemo<DatasetDefinition | null>(() => {
+    if (activeStreamTable) return null;
     const customMatch = customDatasets.find((d) => d.id === activeDatasetId);
     if (customMatch) return customMatch;
     return DATASETS.find((d) => d.id === activeDatasetId) || DATASETS[0];
-  }, [activeDatasetId, customDatasets]);
+  }, [activeDatasetId, customDatasets, activeStreamTable]);
+
+  const activeTableName = activeStreamTable?.tableName ?? activeDataset?.tableName ?? DATASETS[0].tableName;
+  const activePresets = activeStreamTable?.presets ?? activeDataset?.presets ?? [];
+  const activeColumnLabels = useMemo(
+    () =>
+      activeStreamTable
+        ? activeStreamTable.schema.map((c) => ({ key: c.name, label: c.label }))
+        : (activeDataset?.columns ?? []),
+    [activeStreamTable, activeDataset]
+  );
 
   const labelMap = useMemo(() => {
-    return new Map(activeDataset.columns.map((c) => [c.key, c.label]));
-  }, [activeDataset]);
+    return new Map(activeColumnLabels.map((c) => [c.key, c.label]));
+  }, [activeColumnLabels]);
 
   // Initialize the slow-clock background query compiler once and yield on hidden tabs
   useEffect(() => {
@@ -138,7 +206,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
 
   // Configure candidate plan when a fresh table profile finishes
   useEffect(() => {
-    if (!profileReport || profileReport.tableName !== activeDataset.tableName) return;
+    if (!profileReport || profileReport.tableName !== activeTableName) return;
     compilerRef.current?.configure({
       tableName: profileReport.tableName,
       rowCount: profileReport.rowCount,
@@ -146,7 +214,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
       otherTables: knownTablesRef.current,
       totalColumnCount: schema.length || profileReport.columns.length,
     });
-  }, [profileReport, activeDataset.tableName, schema.length]);
+  }, [profileReport, activeTableName, schema.length]);
 
   // Compute live context-aware SQL suggestions + token-matched full queued queries
   const queuedMatches = useMemo(() => {
@@ -165,7 +233,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     return getSQLSuggestions(
       sqlInput,
       cursorPos,
-      activeDataset.tableName,
+      activeTableName,
       profileReport.columns,
       knownTables,
       queuedMatches
@@ -176,7 +244,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     profileReport,
     sqlInput,
     cursorPos,
-    activeDataset.tableName,
+    activeTableName,
     knownTables,
     queuedMatches,
   ]);
@@ -197,22 +265,22 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   }, []);
 
   const runQuery = useCallback(
-    async (sql: string, datasetOverride?: DatasetDefinition, keepHistory = true) => {
-      const ds = datasetOverride || activeDataset;
-      const map = new Map(ds.columns.map((c) => [c.key, c.label]));
+    async (sql: string, tableOverride?: string, keepHistory = true) => {
+      const targetTable = tableOverride || activeTableName;
       setRunning(true);
       setError(null);
+      setPageFetchMs(null);
       setDismissedSuggest(true);
       try {
-        const res = await executeDuckDBQuery(sql, ds.tableName, map);
+        const res = await executePagedDuckDBQuery(sql, targetTable, PAGE_SIZE, 0, labelMap);
         setResult(res);
-        setPage(0);
+        setPage(res.page);
         if (keepHistory && sql.trim()) {
           setQueryHistory((prev) =>
             prev[0] === sql.trim() ? prev : [sql.trim(), ...prev].slice(0, 25)
           );
           setHistoryIdx(-1);
-          compilerRef.current?.recordUserQuery(sql, ds.tableName);
+          compilerRef.current?.recordUserQuery(sql, targetTable);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -220,7 +288,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         setRunning(false);
       }
     },
-    [activeDataset]
+    [activeTableName, labelMap]
   );
 
   // Hydrate dataset (+ preload sibling datasets once for cross-table JOIN discovery) & run live profiling
@@ -234,6 +302,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
       setError(null);
       setSortState(null);
       setPage(0);
+      setPageFetchMs(null);
 
       try {
         let summaries: KnownTableSummary[] = [];
@@ -266,55 +335,80 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
           summaries = knownTablesRef.current;
         }
 
-        const rowObjects = activeDataset.rows.map((row) => {
-          const obj: Record<string, string | number | boolean | null> = {};
-          activeDataset.columns.forEach((col, i) => {
-            obj[col.key] = row[i] ?? null;
-          });
-          return obj;
-        });
+        let targetSchema: ColumnSchema[];
+        let targetRowCount: number;
+        let targetLoadMs: number;
+        let targetTableName: string;
 
-        const cols = activeDataset.columns.map((c) => ({ name: c.key, label: c.label }));
-        const loaded = await loadRowsIntoDuckDB(activeDataset.tableName, cols, rowObjects);
+        if (activeStreamTable) {
+          // Streamed / synthetic tables already reside natively inside DuckDB-Wasm memory — zero JS row copy!
+          targetTableName = activeStreamTable.tableName;
+          targetSchema = activeStreamTable.schema;
+          targetRowCount = activeStreamTable.rowCount;
+          targetLoadMs = activeStreamTable.loadMs;
+        } else if (activeDataset) {
+          const rowObjects = activeDataset.rows.map((row) => {
+            const obj: Record<string, string | number | boolean | null> = {};
+            activeDataset.columns.forEach((col, i) => {
+              obj[col.key] = row[i] ?? null;
+            });
+            return obj;
+          });
+          const cols = activeDataset.columns.map((c) => ({ name: c.key, label: c.label }));
+          const loaded = await loadRowsIntoDuckDB(activeDataset.tableName, cols, rowObjects);
+          targetTableName = activeDataset.tableName;
+          targetSchema = loaded.schema;
+          targetRowCount = activeDataset.rows.length;
+          targetLoadMs = loaded.loadMs;
+        } else {
+          return;
+        }
 
         if (cancelled || seq !== loadSeqRef.current) return;
 
-        // Track custom tables alongside built-ins for cross-table join detection
+        // Track active table alongside built-ins for cross-table join detection
         const updatedSummaries = [
-          ...summaries.filter((t) => t.tableName !== activeDataset.tableName),
+          ...summaries.filter((t) => t.tableName !== targetTableName),
           {
-            tableName: activeDataset.tableName,
-            columns: loaded.schema.map((s) => ({ name: s.name, type: s.type })),
+            tableName: targetTableName,
+            columns: targetSchema.map((s) => ({ name: s.name, type: s.type })),
           },
         ];
         knownTablesRef.current = updatedSummaries;
         setKnownTables(updatedSummaries);
 
-        setSchema(loaded.schema);
-        setLoadedRowCount(activeDataset.rows.length);
-        setLoadDurationMs(loaded.loadMs);
+        setSchema(targetSchema);
+        setLoadedRowCount(targetRowCount);
+        setLoadDurationMs(targetLoadMs);
 
         const initialSql = 'SELECT * FROM table';
         setSqlInput(initialSql);
         setCursorPos(initialSql.length);
 
-        const res = await executeDuckDBQuery(initialSql, activeDataset.tableName, labelMap);
+        const res = await executePagedDuckDBQuery(
+          initialSql,
+          targetTableName,
+          PAGE_SIZE,
+          0,
+          labelMap
+        );
         if (cancelled || seq !== loadSeqRef.current) return;
 
         setResult(res);
+        setPage(res.page);
         setLoading(false);
 
         if (onEngineVersion) {
-          const vRes = await executeDuckDBQuery('SELECT version() AS v', activeDataset.tableName);
+          const vRes = await executeDuckDBQuery('SELECT version() AS v', targetTableName);
           const vVal = vRes.rows[0]?.[0];
           if (vVal) onEngineVersion(String(vVal));
         }
 
-        // Run DuckDB profiling & relationship discovery immediately after table renders
+        // Run DuckDB profiling & relationship discovery straight inside Wasm
         const report = await profileTableInDuckDB(
-          activeDataset.tableName,
-          loaded.schema,
-          activeDataset.rows.length,
+          targetTableName,
+          targetSchema,
+          targetRowCount,
           updatedSummaries
         );
         if (!cancelled && seq === loadSeqRef.current) {
@@ -339,7 +433,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeDataset, labelMap, onEngineVersion]);
+  }, [activeDataset, activeStreamTable, labelMap, onEngineVersion]);
 
   const applySuggestion = (s: SQLSuggestion) => {
     if (s.kind === 'queued' && s.queueId) {
@@ -481,10 +575,17 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
   };
 
   const handleCopyHtmlTable = async () => {
-    const cols = result ? result.columns : activeDataset.columns.map((c) => ({ label: c.label }));
-    const rows = result ? result.rows : activeDataset.rows;
-    const html = generateQueryTableHTML(activeDataset.tableName, cols, rows);
     try {
+      let cols: { label: string }[] = result
+        ? result.columns
+        : activeColumnLabels.map((c) => ({ label: c.label }));
+      let rows: (string | number | boolean | null)[][] = result ? result.rows : [];
+      if (result?.pagedInDuckDB) {
+        const sample = await fetchViewportPage(0, 250, labelMap);
+        cols = sample.columns;
+        rows = sample.rows;
+      }
+      const html = generateQueryTableHTML(activeTableName, cols, rows, 250);
       await navigator.clipboard.writeText(html);
       setCopiedHtml(true);
       window.setTimeout(() => setCopiedHtml(false), 1800);
@@ -493,18 +594,103 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     }
   };
 
-  const handleExportCSV = () => {
+  const handleExport = async (format: 'csv' | 'parquet' | 'ndjson') => {
+    if (!result || exportingFormat) return;
+    setExportingFormat(format);
+    setError(null);
+    try {
+      let blob: Blob;
+      let ext: string = format;
+      let detail = '';
+
+      if (result.pagedInDuckDB) {
+        try {
+          const native = await exportViewportNative(format);
+          blob = native.blob;
+          ext = native.extension;
+          detail = `${formatBytes(native.byteLength)} in ${native.durationMs.toFixed(0)} ms via DuckDB COPY`;
+        } catch (nativeErr) {
+          if (format === 'csv') {
+            const streamed = await exportViewportToCSV(250000);
+            blob = new Blob([streamed.csv], { type: 'text/csv;charset=utf-8' });
+            detail = `${streamed.exportedRows.toLocaleString()} rows streamed`;
+          } else {
+            throw nativeErr;
+          }
+        }
+      } else if (format === 'csv') {
+        blob = new Blob([queryResultToCSV(result)], { type: 'text/csv;charset=utf-8' });
+      } else {
+        throw new Error(`Native ${format.toUpperCase()} export requires a SELECT query viewport.`);
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeTableName}-query.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      if (detail) {
+        showDropNotice(`Exported ${activeTableName}-query.${ext} · ${detail}`, 5000);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `${format.toUpperCase()} export failed: ${err.message}`
+          : `${format.toUpperCase()} export failed.`
+      );
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const handlePageChange = async (nextPage: number) => {
     if (!result) return;
-    const csv = queryResultToCSV(result);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeDataset.tableName}-query.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const maxPage = Math.max(0, Math.ceil(result.rowCount / PAGE_SIZE) - 1);
+    const clamped = Math.max(0, Math.min(nextPage, maxPage));
+    if (clamped === page) return;
+
+    if (!result.pagedInDuckDB) {
+      setPage(clamped);
+      return;
+    }
+
+    setPaging(true);
+    try {
+      const slice = await fetchViewportPage(clamped, PAGE_SIZE, labelMap);
+      setPage(clamped);
+      setPageFetchMs(slice.durationMs);
+      setResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              columns: slice.columns,
+              rows: slice.rows,
+              page: clamped,
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(err instanceof Error ? `Unable to load page: ${err.message}` : 'Unable to load page.');
+    } finally {
+      setPaging(false);
+    }
+  };
+
+  const buildDefaultPresets = (cols: { name: string }[]) => {
+    const firstCol = cols[0]?.name || 'id';
+    return [
+      { label: 'Select all', sql: 'SELECT * FROM table' },
+      { label: 'First 10 rows', sql: 'SELECT * FROM table LIMIT 10' },
+      { label: 'Row count', sql: 'SELECT COUNT(*) AS total_rows FROM table' },
+      {
+        label: `Filter ${firstCol} IS NULL`,
+        sql: `SELECT * FROM table WHERE ${quoteIdentifier(firstCol)} IS NULL`,
+      },
+    ];
   };
 
   const ingestDataText = (raw: string, fileName?: string, overrideName?: string) => {
@@ -521,7 +707,6 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
       }
 
       const cleanName = sanitizeIdentifier(overrideName || parsed.suggestedTableName || 'ad_hoc_table', 0);
-      const firstCol = parsed.columns[0].key;
       const dsId = `custom-${cleanName}`;
 
       const newDs: DatasetDefinition = {
@@ -531,15 +716,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         description: `Loaded from ${parsed.format.toUpperCase()} locally in browser (${parsed.rows.length.toLocaleString()} rows · ${parsed.columns.length} columns).`,
         columns: parsed.columns,
         rows: parsed.rows,
-        presets: [
-          { label: 'Select all', sql: 'SELECT * FROM table' },
-          { label: 'First 10 rows', sql: 'SELECT * FROM table LIMIT 10' },
-          { label: 'Row count', sql: 'SELECT COUNT(*) AS total_rows FROM table' },
-          {
-            label: `Filter ${firstCol} IS NULL`,
-            sql: `SELECT * FROM table WHERE ${quoteIdentifier(firstCol)} IS NULL`,
-          },
-        ],
+        presets: buildDefaultPresets(parsed.columns.map((c) => ({ name: c.key }))),
       };
 
       setCustomDatasets((prev) => {
@@ -548,10 +725,10 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
       });
       setActiveDatasetId(dsId);
       setShowImportPanel(false);
-      setDropNotice(
-        `Created <table data-action="query-table" data-table-name="${cleanName}"> from ${fileName || parsed.format.toUpperCase()} · ${parsed.rows.length.toLocaleString()} rows`
+      showDropNotice(
+        `Created <table data-action="query-table" data-table-name="${cleanName}"> from ${fileName || parsed.format.toUpperCase()} · ${parsed.rows.length.toLocaleString()} rows`,
+        6000
       );
-      window.setTimeout(() => setDropNotice(null), 5000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to parse dropped file.';
       setImportError(msg);
@@ -559,21 +736,196 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     }
   };
 
-  const readDroppedFile = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      ingestDataText(text, file.name);
+  const readDroppedFile = async (file: File) => {
+    setImportError(null);
+    setError(null);
+    setIngestingFile(true);
+
+    try {
+      const loaded = await loadFileIntoDuckDB(file);
+
+      // Handle wrapped JSON objects like { "data": [ ... ] } gracefully on reasonable sizes
+      const looksWrappedJson =
+        loaded.format === 'json' &&
+        loaded.rowCount === 1 &&
+        file.size <= 15 * 1024 * 1024 &&
+        loaded.schema.some((c) => c.type.includes('LIST') || c.type.includes('STRUCT') || c.type.includes('[]'));
+
+      if (looksWrappedJson) {
+        const text = await file.text();
+        ingestDataText(text, file.name);
+        return;
+      }
+
+      const id = `stream-${loaded.tableName}`;
+      const entry: StreamTableEntry = {
+        id,
+        name: loaded.tableName,
+        tableName: loaded.tableName,
+        schema: loaded.schema,
+        rowCount: loaded.rowCount,
+        loadMs: loaded.loadMs,
+        fileBytes: loaded.fileBytes,
+        format: loaded.format,
+        storageMode: loaded.storageMode,
+        sourceFileCount: loaded.sourceFileCount,
+        presets: buildDefaultPresets(loaded.schema),
+      };
+
+      setStreamTables((prev) => {
+        const filtered = prev.filter((t) => t.id !== id);
+        return [...filtered, entry];
+      });
+      setActiveDatasetId(id);
+      setShowImportPanel(false);
+      showDropNotice(
+        `Streamed ${file.name} (${formatBytes(loaded.fileBytes)}) as ${
+          loaded.storageMode === 'view' ? 'zero-copy VIEW' : 'DuckDB TABLE'
+        } → ${loaded.tableName} · ${loaded.rowCount.toLocaleString()} rows in ${loaded.loadMs.toFixed(0)} ms`,
+        8000
+      );
+    } catch (streamErr) {
+      // Fall back to JS parser only for small text files (never Parquet or giant files)
+      const isParquet = file.name.toLowerCase().endsWith('.parquet');
+      if (!isParquet && file.size <= 15 * 1024 * 1024) {
+        try {
+          const text = await file.text();
+          ingestDataText(text, file.name);
+          return;
+        } catch {
+          // Surface original DuckDB stream error below
+        }
+      }
+      const msg =
+        streamErr instanceof Error
+          ? `Unable to stream "${file.name}": ${streamErr.message}`
+          : `Unable to stream "${file.name}".`;
+      setImportError(msg);
+      setError(msg);
+    } finally {
+      setIngestingFile(false);
+    }
+  };
+
+  const handleLoadSynthetic100k = async () => {
+    setImportError(null);
+    setError(null);
+    setIngestingFile(true);
+    try {
+      const loaded = await loadSyntheticLargeTableInDuckDB('telemetry_100k', 100000);
+      const id = `stream-${loaded.tableName}`;
+      const entry: StreamTableEntry = {
+        id,
+        name: 'telemetry_100k',
+        tableName: loaded.tableName,
+        schema: loaded.schema,
+        rowCount: loaded.rowCount,
+        loadMs: loaded.loadMs,
+        format: 'synthetic',
+        presets: [
+          { label: 'Select all', sql: 'SELECT * FROM table' },
+          {
+            label: 'Alerts & warnings',
+            sql: "SELECT * FROM table WHERE status IN ('warning', 'alert') ORDER BY temperature DESC",
+          },
+          {
+            label: 'By region',
+            sql: 'SELECT region, COUNT(*) AS rows, ROUND(AVG(temperature), 2) AS avg_temp, ROUND(AVG(humidity_pct), 2) AS avg_hum FROM table GROUP BY region ORDER BY avg_temp DESC',
+          },
+          {
+            label: 'Missing notes',
+            sql: 'SELECT * FROM table WHERE calibration_note IS NULL ORDER BY row_id DESC',
+          },
+        ],
+      };
+      setStreamTables((prev) => [...prev.filter((t) => t.id !== id), entry]);
+      setActiveDatasetId(id);
+      setShowImportPanel(false);
+      showDropNotice(
+        `Generated 100,000 rows natively inside DuckDB-Wasm in ${loaded.loadMs.toFixed(0)} ms · viewport paging keeps only 25 rows in JS memory`,
+        8000
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate 100k table.');
+    } finally {
+      setIngestingFile(false);
+    }
+  };
+
+  const ingestFileBatch = async (files: File[]) => {
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      await readDroppedFile(files[0]);
+      return;
+    }
+
+    const detectFmt = (name: string) => {
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.parquet')) return 'parquet';
+      if (lower.endsWith('.tsv')) return 'tsv';
+      if (lower.endsWith('.json') || lower.endsWith('.jsonl') || lower.endsWith('.ndjson')) {
+        return 'json';
+      }
+      return 'csv';
     };
-    reader.onerror = () => {
-      setError(`Unable to read "${file.name}".`);
-    };
-    reader.readAsText(file);
+
+    const grouped = new Map<string, File[]>();
+    for (const f of files) {
+      const fmt = detectFmt(f.name);
+      const list = grouped.get(fmt) || [];
+      list.push(f);
+      grouped.set(fmt, list);
+    }
+
+    for (const [fmt, groupFiles] of grouped.entries()) {
+      if (groupFiles.length === 1) {
+        await readDroppedFile(groupFiles[0]);
+        continue;
+      }
+      setImportError(null);
+      setError(null);
+      setIngestingFile(true);
+      try {
+        const loaded = await loadFilesBatchUnionIntoDuckDB(groupFiles);
+        const id = `stream-${loaded.tableName}`;
+        const entry: StreamTableEntry = {
+          id,
+          name: loaded.tableName,
+          tableName: loaded.tableName,
+          schema: loaded.schema,
+          rowCount: loaded.rowCount,
+          loadMs: loaded.loadMs,
+          fileBytes: loaded.fileBytes,
+          format: loaded.format,
+          storageMode: loaded.storageMode,
+          sourceFileCount: loaded.sourceFileCount ?? groupFiles.length,
+          presets: buildDefaultPresets(loaded.schema),
+        };
+        setStreamTables((prev) => [...prev.filter((t) => t.id !== id), entry]);
+        setActiveDatasetId(id);
+        setShowImportPanel(false);
+        showDropNotice(
+          `Unioned ${groupFiles.length} ${fmt.toUpperCase()} shards (${formatBytes(loaded.fileBytes)}) as ${
+            loaded.storageMode === 'view' ? 'zero-copy VIEW' : 'DuckDB TABLE'
+          } → ${loaded.tableName} · ${loaded.rowCount.toLocaleString()} rows in ${loaded.loadMs.toFixed(0)} ms`,
+          8500
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? `Batch union failed for ${fmt.toUpperCase()} files: ${err.message}`
+            : `Batch union failed for ${fmt.toUpperCase()} files.`;
+        setImportError(msg);
+        setError(msg);
+      } finally {
+        setIngestingFile(false);
+      }
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
-    files.forEach(readDroppedFile);
+    void ingestFileBatch(files);
     e.target.value = '';
   };
 
@@ -611,19 +963,21 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length === 0) return;
 
-    const supported = files.filter((f) => /\.(csv|tsv|json|jsonl|ndjson|txt)$/i.test(f.name));
+    const supported = files.filter((f) => /\.(csv|tsv|json|jsonl|ndjson|parquet|txt)$/i.test(f.name));
     if (supported.length === 0) {
-      setError('Drop a .csv, .tsv, .json, .jsonl, or .ndjson file to generate a queryable HTML table.');
+      setError('Drop a .csv, .tsv, .json, .jsonl, .ndjson, or .parquet file to stream it directly into DuckDB-Wasm.');
       return;
     }
 
-    supported.forEach(readDroppedFile);
+    void ingestFileBatch(supported);
   };
 
-  const totalPages = result ? Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE)) : 1;
+  const totalPages = result ? Math.max(1, Math.ceil(result.rowCount / PAGE_SIZE)) : 1;
   const currentPage = Math.min(page, totalPages - 1);
   const pageRows = result
-    ? result.rows.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE)
+    ? result.pagedInDuckDB
+      ? result.rows
+      : result.rows.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE)
     : [];
 
   return (
@@ -681,6 +1035,26 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               </button>
             );
           })}
+          {streamTables.map((st) => {
+            const active = activeDatasetId === st.id;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => {
+                  setActiveDatasetId(st.id);
+                  setShowImportPanel(false);
+                }}
+                className={`rounded-md px-3 py-1.5 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-white text-[#1D4ED8] shadow-xs'
+                    : 'text-[#1D4ED8]/80 hover:text-[#1D4ED8]'
+                }`}
+              >
+                {st.name}
+              </button>
+            );
+          })}
           <button
             type="button"
             onClick={() => setShowImportPanel((v) => !v)}
@@ -696,22 +1070,33 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         </div>
       </div>
 
-      {/* Collapsible CSV / JSON Import Panel */}
+      {/* Collapsible Stream File / Paste Import Panel */}
       {showImportPanel && (
         <section className="rounded-xl border border-[#CBD5E1] bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-[#0F172A]">Import CSV, TSV, JSON, or NDJSON</h2>
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                Stream CSV, TSV, JSON, NDJSON, or Parquet
+              </h2>
               <p className="text-xs text-[#64748B]">
-                Parsed locally into an HTML <code className="font-mono text-[#0F172A]">&lt;table data-action=&quot;query-table&quot;&gt;</code> and loaded into DuckDB-Wasm. You can also drop files straight onto the omnibox.
+                Files register directly via DuckDB-Wasm&apos;s <code className="font-mono text-[#0F172A]">BROWSER_FILEREADER</code> handle—parsed in C++/Wasm with SQL viewport paging so huge files don&apos;t fill the JS heap.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleLoadSynthetic100k()}
+                disabled={ingestingFile}
+                className="rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                title="Generate 100,000 rows directly inside DuckDB-Wasm to test viewport paging"
+              >
+                {ingestingFile ? 'Loading…' : 'Test 100k rows'}
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".csv,.tsv,.json,.jsonl,.ndjson,.txt"
+                accept=".csv,.tsv,.json,.jsonl,.ndjson,.parquet,.txt"
                 onChange={handleFileUpload}
                 className="sr-only"
                 id="qt-csv-file"
@@ -791,10 +1176,10 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
           <div className="pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#1D4ED8] bg-[#EFF6FF]/92 backdrop-blur-[1px] px-6 text-center">
             <Upload className="h-7 w-7 text-[#1D4ED8]" aria-hidden="true" />
             <p className="mt-2.5 text-base font-semibold text-[#1E3A8A]">
-              Drop CSV, TSV, or JSON to create a queryable HTML table
+              Drop CSV, TSV, JSON, or Parquet to stream straight into DuckDB-Wasm
             </p>
             <p className="mt-1 font-mono text-xs text-[#1D4ED8]">
-              Generates &lt;table data-action=&quot;query-table&quot;&gt; · loads into DuckDB-Wasm locally
+              Uses BROWSER_FILEREADER handle · SQL viewport paging keeps only 25 rows in JS memory
             </p>
           </div>
         )}
@@ -930,8 +1315,8 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-1.5 text-[11px] text-[#64748B]">
                   <span className="font-mono tabular-nums">
                     {queueSnapshot && queueSnapshot.queueSize > 0
-                      ? `${activeDataset.tableName} · ${queueSnapshot.queueSize} queued · ${queueSnapshot.prunedCount} pruned`
-                      : `Context suggestions from ${activeDataset.tableName} profile`}
+                      ? `${activeTableName} · ${queueSnapshot.queueSize} queued · ${queueSnapshot.prunedCount} pruned`
+                      : `Context suggestions from ${activeTableName} profile`}
                   </span>
                   <span className="font-mono">↑↓ · Tab accept · Esc close</span>
                 </div>
@@ -943,7 +1328,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
               <span className="text-xs text-[#64748B]">Try:</span>
-              {activeDataset.presets.map((preset) => {
+              {activePresets.map((preset) => {
                 const isCurrent = sqlInput.trim() === preset.sql.trim();
                 return (
                   <button
@@ -963,7 +1348,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               })}
             </div>
             <span className="hidden sm:inline text-xs text-[#64748B] whitespace-nowrap shrink-0">
-              Drop <code className="font-mono text-[#475569]">.csv</code> or <code className="font-mono text-[#475569]">.json</code> onto the omnibox
+              Drop <code className="font-mono text-[#475569]">.csv</code>, <code className="font-mono text-[#475569]">.json</code>, or <code className="font-mono text-[#475569]">.parquet</code> onto the omnibox
             </span>
           </div>
 
@@ -985,21 +1370,43 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         {/* Unboxed Metadata & Action Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC]/60 px-4 py-2.5 text-xs text-[#64748B]">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
-            <span className="font-medium text-[#0F172A]">{activeDataset.tableName}</span>
+            <span className="font-medium text-[#0F172A]">{activeTableName}</span>
             <span aria-hidden="true">·</span>
             <span>
               {loading
                 ? 'Loading DuckDB-Wasm…'
-                : `${loadedRowCount.toLocaleString()} loaded (${loadDurationMs.toFixed(1)} ms)`}
+                : `${loadedRowCount.toLocaleString()} loaded (${loadDurationMs.toFixed(0)} ms)`}
             </span>
+            {activeStreamTable?.fileBytes !== undefined && !loading && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {formatBytes(activeStreamTable.fileBytes)}{' '}
+                  {activeStreamTable.storageMode === 'view' ? 'zero-copy view' : 'table'}
+                  {activeStreamTable.sourceFileCount && activeStreamTable.sourceFileCount > 1
+                    ? ` (${activeStreamTable.sourceFileCount} files unioned)`
+                    : ''}
+                </span>
+              </>
+            )}
             {result && !loading && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="text-[#0F172A]">
-                  {result.rowCount.toLocaleString()} returned
+                  {result.rowCount.toLocaleString()} matched
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{result.durationMs.toFixed(2)} ms</span>
+                <span>
+                  {(pageFetchMs ?? result.durationMs).toFixed(2)} ms
+                </span>
+                {result.pagedInDuckDB && result.rowCount > PAGE_SIZE && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      viewport {pageRows.length}/{result.rowCount.toLocaleString()} in JS
+                    </span>
+                  </>
+                )}
               </>
             )}
             {result?.rewrittenAlias && !loading && (
@@ -1007,7 +1414,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
                 <span aria-hidden="true">·</span>
                 <span className="font-sans text-[#475569]">
                   alias <code className="font-mono text-[#0F172A]">table</code> →{' '}
-                  <code className="font-mono text-[#0F172A]">{activeDataset.tableName}</code>
+                  <code className="font-mono text-[#0F172A]">{activeTableName}</code>
                 </span>
               </>
             )}
@@ -1039,15 +1446,28 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               )}
               {copiedSql ? 'Copied' : 'Copy SQL'}
             </button>
-            <button
-              type="button"
-              onClick={handleExportCSV}
-              disabled={!result || result.rowCount === 0}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[#475569] hover:bg-[#E2E8F0]/60 hover:text-[#0F172A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              Export CSV
-            </button>
+            <div className="flex items-center gap-0.5 rounded-md border border-[#E2E8F0] bg-white p-0.5">
+              <span className="inline-flex items-center gap-1 px-1.5 text-[11px] text-[#64748B]">
+                <Download className="h-3 w-3" aria-hidden="true" />
+              </span>
+              {(['csv', 'parquet', 'ndjson'] as const).map((fmt) => {
+                const label = fmt === 'parquet' ? 'Parquet' : fmt.toUpperCase();
+                const isBusy = exportingFormat === fmt;
+                const disabled = !result || result.rowCount === 0 || (fmt !== 'csv' && !result.pagedInDuckDB) || exportingFormat !== null;
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => void handleExport(fmt)}
+                    disabled={disabled}
+                    title={`Export via DuckDB COPY TO (${label}${fmt === 'parquet' ? ', ZSTD' : ''})`}
+                    className="rounded px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:bg-[#EFF6FF] hover:text-[#1D4ED8] disabled:opacity-35 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {isBusy ? '…' : label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -1055,7 +1475,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
         <div className="table-scroll overflow-x-auto">
           <table
             data-action="query-table"
-            data-table-name={activeDataset.tableName}
+            data-table-name={activeTableName}
             className="w-full border-collapse text-left text-[13px]"
           >
             <thead>
@@ -1103,7 +1523,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               {loading ? (
                 Array.from({ length: 8 }).map((_, idx) => (
                   <tr key={idx} className="h-10">
-                    {activeDataset.columns.map((col) => (
+                    {activeColumnLabels.map((col) => (
                       <td key={col.key} className="px-4 py-2.5">
                         <div className="h-3.5 w-20 animate-pulse rounded bg-[#E2E8F0]" />
                       </td>
@@ -1114,7 +1534,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
                 pageRows.map((row, rIdx) => (
                   <tr
                     key={`${currentPage}-${rIdx}`}
-                    className="h-10 hover:bg-[#F8FAFC] transition-colors"
+                    className={`h-10 hover:bg-[#F8FAFC] transition-colors ${paging ? 'opacity-60' : ''}`}
                   >
                     {result.columns.map((col, cIdx) => {
                       const val = row[cIdx];
@@ -1149,7 +1569,7 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               ) : (
                 <tr>
                   <td
-                    colSpan={Math.max(1, (result?.columns ?? activeDataset.columns).length)}
+                    colSpan={Math.max(1, (result?.columns ?? activeColumnLabels).length)}
                     className="px-4 py-12 text-center"
                   >
                     <p className="text-sm font-medium text-[#334155]">
@@ -1189,15 +1609,24 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
             ))}
           </div>
 
-          {result && result.rows.length > PAGE_SIZE && (
+          {result && result.rowCount > PAGE_SIZE && (
             <div className="flex items-center gap-2 font-mono tabular-nums shrink-0">
               <span>
-                Page {currentPage + 1} of {totalPages}
+                Page {(currentPage + 1).toLocaleString()} of {totalPages.toLocaleString()}
               </span>
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                disabled={currentPage === 0}
+                onClick={() => void handlePageChange(0)}
+                disabled={currentPage === 0 || paging}
+                className="rounded border border-[#CBD5E1] px-1.5 py-0.5 text-[11px] text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+                title="First page"
+              >
+                First
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePageChange(currentPage - 1)}
+                disabled={currentPage === 0 || paging}
                 aria-label="Previous page"
                 className="rounded border border-[#CBD5E1] p-1 text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
               >
@@ -1205,12 +1634,21 @@ export function WorkbenchView({ onEngineVersion }: WorkbenchViewProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-                disabled={currentPage >= totalPages - 1}
+                onClick={() => void handlePageChange(currentPage + 1)}
+                disabled={currentPage >= totalPages - 1 || paging}
                 aria-label="Next page"
                 className="rounded border border-[#CBD5E1] p-1 text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
               >
                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePageChange(totalPages - 1)}
+                disabled={currentPage >= totalPages - 1 || paging}
+                className="rounded border border-[#CBD5E1] px-1.5 py-0.5 text-[11px] text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-40 cursor-pointer"
+                title="Last page"
+              >
+                Last
               </button>
             </div>
           )}

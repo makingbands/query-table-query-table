@@ -331,11 +331,10 @@ export function PresentationView({ onOpenWorkbench, onOpenDocs }: PresentationVi
       setDropError('Drop a .csv, .tsv, .json, .jsonl, or .ndjson file.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      void ingestSlideDrop(typeof reader.result === 'string' ? reader.result : '', file.name);
-    };
-    reader.readAsText(file);
+    void file
+      .text()
+      .then((text) => ingestSlideDrop(text, file.name))
+      .catch(() => setDropError(`Unable to read "${file.name}".`));
   };
 
   const runLiveBenchmark = async () => {

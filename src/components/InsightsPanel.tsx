@@ -21,6 +21,7 @@ import {
   runSpectralAnalysisInDuckDB,
 } from '../lib/spectralAnalysis';
 import { quoteIdentifier } from '../lib/queryTable';
+import { MultiViewPanel } from './MultiViewPanel';
 import { PeriodogramChart } from './PeriodogramChart';
 import { RelationshipChart } from './RelationshipChart';
 
@@ -35,7 +36,7 @@ interface InsightsPanelProps {
   onQueueIntervalChange?: (ms: number) => void;
 }
 
-type InsightTab = 'relationships' | 'spectral' | 'queries' | 'queue' | 'profiles';
+type InsightTab = 'relationships' | 'multiview' | 'spectral' | 'queries' | 'queue' | 'profiles';
 
 const SIGNAL_KIND_LABELS: Record<SignalKind, string> = {
   amplitude: 'Amplitude',
@@ -235,6 +236,17 @@ export function InsightsPanel({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('multiview')}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'multiview'
+                ? 'bg-white text-[#0F172A] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            Multi-view
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('spectral')}
             className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'spectral'
@@ -398,6 +410,13 @@ export function InsightsPanel({
             </div>
           </div>
         )
+      ) : activeTab === 'multiview' && report ? (
+        <MultiViewPanel
+          tableName={report.tableName}
+          columns={report.columns}
+          rowCountHint={report.rowCount}
+          onRunSql={onRunSql}
+        />
       ) : activeTab === 'queries' ? (
         <div className="grid grid-cols-1 divide-y divide-[#F1F5F9] lg:grid-cols-2 lg:divide-x">
           {suggestedQueries.map((item) => (

@@ -39,6 +39,8 @@ export interface DiscoveredRelationship {
   strength: number; // 0..1 normalized sorting priority only (never shown as fake score)
   columns: string[];
   sql: string;
+  /** Exact [leftTable, rightTable] pair for cross-table joins (avoids fragile id splitting). */
+  joinTables?: [string, string];
 }
 
 export interface SuggestedQuery {
@@ -108,29 +110,101 @@ export async function profileTableInDuckDB(
   }
 
   // 1. Compute per-column statistics in DuckDB-Wasm (bounded for wide 200+ col tables)
+  // Batch all summary aggregates into ONE columnar scan instead of N+1 separate queries.
   const colsToProfile = schema.slice(0, 48);
+  const toNum = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : v !== null && v !== undefined ? Number(v) : null;
+
+  const batchedSelects: string[] = [];
+  const colOffsets: number[] = [];
+  let cursor = 0;
   for (const col of colsToProfile) {
     const qCol = quoteIdentifier(col.name);
+    colOffsets.push(cursor);
+    if (col.isNumeric) {
+      batchedSelects.push(
+        `COUNT(*) - COUNT(${qCol})`,
+        `COUNT(DISTINCT ${qCol})`,
+        `MIN(${qCol})`,
+        `QUANTILE_CONT(${qCol}, 0.25)`,
+        `MEDIAN(${qCol})`,
+        `QUANTILE_CONT(${qCol}, 0.75)`,
+        `MAX(${qCol})`,
+        `AVG(${qCol})`
+      );
+      cursor += 8;
+    } else {
+      batchedSelects.push(
+        `COUNT(*) - COUNT(${qCol})`,
+        `COUNT(DISTINCT ${qCol})`,
+        `CAST(MIN(${qCol}) AS VARCHAR)`,
+        `CAST(MAX(${qCol}) AS VARCHAR)`
+      );
+      cursor += 4;
+    }
+  }
+
+  let batchedRow: (string | number | boolean | null)[] | null = null;
+  if (batchedSelects.length > 0) {
+    try {
+      const batchRes = await executeDuckDBQuery(
+        `SELECT ${batchedSelects.join(', ')} FROM ${quoted}`,
+        tableName
+      );
+      batchedRow = batchRes.rows[0] || null;
+    } catch {
+      batchedRow = null;
+    }
+  }
+
+  for (let idx = 0; idx < colsToProfile.length; idx++) {
+    const col = colsToProfile[idx];
+    const qCol = quoteIdentifier(col.name);
+    const offset = colOffsets[idx];
     try {
       if (col.isNumeric) {
-        const statsRes = await executeDuckDBQuery(
-          `SELECT
-             COUNT(*) - COUNT(${qCol}) AS null_count,
-             COUNT(DISTINCT ${qCol}) AS distinct_count,
-             MIN(${qCol}) AS min_val,
-             QUANTILE_CONT(${qCol}, 0.25) AS p25_val,
-             MEDIAN(${qCol}) AS med_val,
-             QUANTILE_CONT(${qCol}, 0.75) AS p75_val,
-             MAX(${qCol}) AS max_val,
-             AVG(${qCol}) AS mean_val
-           FROM ${quoted}`,
-          tableName
-        );
-        const r = statsRes.rows[0] || [];
-        const nullCount = Number(r[0] ?? 0);
-        const distinctCount = Number(r[1] ?? 0);
-        const toNum = (v: unknown): number | null =>
-          typeof v === 'number' && Number.isFinite(v) ? v : v !== null && v !== undefined ? Number(v) : null;
+        let nullCount = 0;
+        let distinctCount = 0;
+        let minVal: number | null = null;
+        let p25Val: number | null = null;
+        let medVal: number | null = null;
+        let p75Val: number | null = null;
+        let maxVal: number | null = null;
+        let meanVal: number | null = null;
+
+        if (batchedRow) {
+          nullCount = Number(batchedRow[offset] ?? 0);
+          distinctCount = Number(batchedRow[offset + 1] ?? 0);
+          minVal = toNum(batchedRow[offset + 2]);
+          p25Val = toNum(batchedRow[offset + 3]);
+          medVal = toNum(batchedRow[offset + 4]);
+          p75Val = toNum(batchedRow[offset + 5]);
+          maxVal = toNum(batchedRow[offset + 6]);
+          meanVal = toNum(batchedRow[offset + 7]);
+        } else {
+          const statsRes = await executeDuckDBQuery(
+            `SELECT
+               COUNT(*) - COUNT(${qCol}) AS null_count,
+               COUNT(DISTINCT ${qCol}) AS distinct_count,
+               MIN(${qCol}) AS min_val,
+               QUANTILE_CONT(${qCol}, 0.25) AS p25_val,
+               MEDIAN(${qCol}) AS med_val,
+               QUANTILE_CONT(${qCol}, 0.75) AS p75_val,
+               MAX(${qCol}) AS max_val,
+               AVG(${qCol}) AS mean_val
+             FROM ${quoted}`,
+            tableName
+          );
+          const r = statsRes.rows[0] || [];
+          nullCount = Number(r[0] ?? 0);
+          distinctCount = Number(r[1] ?? 0);
+          minVal = toNum(r[2]);
+          p25Val = toNum(r[3]);
+          medVal = toNum(r[4]);
+          p75Val = toNum(r[5]);
+          maxVal = toNum(r[6]);
+          meanVal = toNum(r[7]);
+        }
 
         let topValues: TopValue[] = [];
         if (distinctCount > 0 && distinctCount <= 10) {
@@ -158,41 +232,58 @@ export async function profileTableInDuckDB(
           nullCount,
           nullPct: (nullCount / rowCount) * 100,
           distinctCount,
-          min: toNum(r[2]),
-          p25: toNum(r[3]),
-          median: toNum(r[4]),
-          p75: toNum(r[5]),
-          max: toNum(r[6]),
-          mean: toNum(r[7]),
+          min: minVal,
+          p25: p25Val,
+          median: medVal,
+          p75: p75Val,
+          max: maxVal,
+          mean: meanVal,
           topValues,
         });
       } else {
-        const statsRes = await executeDuckDBQuery(
-          `SELECT
-             COUNT(*) - COUNT(${qCol}) AS null_count,
-             COUNT(DISTINCT ${qCol}) AS distinct_count,
-             CAST(MIN(${qCol}) AS VARCHAR) AS min_val,
-             CAST(MAX(${qCol}) AS VARCHAR) AS max_val
-           FROM ${quoted}`,
-          tableName
-        );
-        const r = statsRes.rows[0] || [];
-        const nullCount = Number(r[0] ?? 0);
-        const distinctCount = Number(r[1] ?? 0);
+        let nullCount = 0;
+        let distinctCount = 0;
+        let minStr: string | null = null;
+        let maxStr: string | null = null;
 
-        const tvRes = await executeDuckDBQuery(
-          `SELECT CAST(${qCol} AS VARCHAR) AS v, COUNT(*) AS c
-           FROM ${quoted}
-           WHERE ${qCol} IS NOT NULL
-           GROUP BY 1
-           ORDER BY c DESC, v ASC
-           LIMIT 10`,
-          tableName
-        );
-        const topValues: TopValue[] = tvRes.rows.map((tr) => ({
-          value: String(tr[0] ?? ''),
-          count: Number(tr[1] ?? 0),
-        }));
+        if (batchedRow) {
+          nullCount = Number(batchedRow[offset] ?? 0);
+          distinctCount = Number(batchedRow[offset + 1] ?? 0);
+          minStr = batchedRow[offset + 2] !== null && batchedRow[offset + 2] !== undefined ? String(batchedRow[offset + 2]) : null;
+          maxStr = batchedRow[offset + 3] !== null && batchedRow[offset + 3] !== undefined ? String(batchedRow[offset + 3]) : null;
+        } else {
+          const statsRes = await executeDuckDBQuery(
+            `SELECT
+               COUNT(*) - COUNT(${qCol}) AS null_count,
+               COUNT(DISTINCT ${qCol}) AS distinct_count,
+               CAST(MIN(${qCol}) AS VARCHAR) AS min_val,
+               CAST(MAX(${qCol}) AS VARCHAR) AS max_val
+             FROM ${quoted}`,
+            tableName
+          );
+          const r = statsRes.rows[0] || [];
+          nullCount = Number(r[0] ?? 0);
+          distinctCount = Number(r[1] ?? 0);
+          minStr = r[2] !== null && r[2] !== undefined ? String(r[2]) : null;
+          maxStr = r[3] !== null && r[3] !== undefined ? String(r[3]) : null;
+        }
+
+        let topValues: TopValue[] = [];
+        if (distinctCount > 0 && distinctCount <= Math.max(64, Math.floor(rowCount * 0.5))) {
+          const tvRes = await executeDuckDBQuery(
+            `SELECT CAST(${qCol} AS VARCHAR) AS v, COUNT(*) AS c
+             FROM ${quoted}
+             WHERE ${qCol} IS NOT NULL
+             GROUP BY 1
+             ORDER BY c DESC, v ASC
+             LIMIT 10`,
+            tableName
+          );
+          topValues = tvRes.rows.map((tr) => ({
+            value: String(tr[0] ?? ''),
+            count: Number(tr[1] ?? 0),
+          }));
+        }
 
         columns.push({
           name: col.name,
@@ -203,8 +294,8 @@ export async function profileTableInDuckDB(
           nullCount,
           nullPct: (nullCount / rowCount) * 100,
           distinctCount,
-          min: r[2] !== null && r[2] !== undefined ? String(r[2]) : null,
-          max: r[3] !== null && r[3] !== undefined ? String(r[3]) : null,
+          min: minStr,
+          max: maxStr,
           topValues,
         });
       }
@@ -441,6 +532,7 @@ export async function profileTableInDuckDB(
             evidence: `${overlap} shared key${overlap === 1 ? '' : 's'}`,
             strength: 0.88,
             columns: [myCol.name],
+            joinTables: [tableName, other.tableName],
             sql: `SELECT a.${quoteIdentifier(myCol.name)}, ${joinMetric}COUNT(DISTINCT a.${quoteIdentifier(idLikeCol.name)}) AS ${tableName}_rows, COUNT(*) AS matched_pairs FROM ${quoteIdentifier(tableName)} a INNER JOIN ${quoteIdentifier(other.tableName)} b ON a.${quoteIdentifier(myCol.name)} = b.${quoteIdentifier(matchCol.name)} GROUP BY 1 ORDER BY matched_pairs DESC`,
           });
         }
